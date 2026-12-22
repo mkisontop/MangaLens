@@ -62,6 +62,25 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun `v2 routes published installs to the signed package and does not prompt again`() {
+        val assets = mapOf(
+            "MangaLens.apk" to "https://github.com/mkisontop/MangaLens/releases/download/v2.0.0/MangaLens.apk",
+            "MangaLens-legacy-update.apk" to "https://download/legacy",
+            "MangaLens-2.0.0.apk" to "https://download/versioned",
+        )
+        for (api in listOf(26, 28, 35)) {
+            val update = checkNotNull(updateFor("1.1.4", api, UpdateChecker.SigningTrack.RELEASE, assets, "2.0.0"))
+            assertEquals(assets["MangaLens.apk"], update.url)
+            assertFalse(update.legacyBridge)
+            assertFalse(update.requiresReinstall)
+            assertEquals(null, updateFor("2.0.0", api, UpdateChecker.SigningTrack.RELEASE, assets, "2.0.0"))
+        }
+        val legacy = checkNotNull(updateFor("0.9.1", 28, UpdateChecker.SigningTrack.LEGACY_DEBUG, assets, "2.0.0"))
+        assertTrue(legacy.legacyBridge)
+        assertEquals(assets["MangaLens-legacy-update.apk"], legacy.url)
+    }
+
+    @Test
     fun `debug-signed installs use the rotation bridge on Android 9 and newer`() {
         val update = updateFor("0.9.1", 28, UpdateChecker.SigningTrack.LEGACY_DEBUG)!!
 

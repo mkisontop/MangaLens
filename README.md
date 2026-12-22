@@ -11,17 +11,34 @@ lettering — speech balloons, narration, text drawn on the art, sound
 effects — translates it to natural English, and letters it back in the way a
 scanlation team would: balloons wiped and re-typeset, text on the art erased
 and re-lettered in its own colours. Hands-free: scroll and it clears, stop
-and the next page translates itself. With Gemini the first line appears
-about 1.5–2 s after you stop.
+and the next page translates itself. Previously translated lines can return
+while your AI provider reads newly revealed dialogue.
 
 **[⤓ Download the latest APK](https://github.com/mkisontop/mangalens/releases/latest/download/MangaLens.apk)**
 · [website](https://mangalenz.net)
 · [all releases](https://github.com/mkisontop/mangalens/releases)
 · [changelog](CHANGELOG.md)
 
-Current release: **1.1.4**. Still on 0.9.1? Follow the
+The current release is [**2.0.0**](https://github.com/mkisontop/MangaLens/releases/tag/v2.0.0). Still on 0.9.1? Follow the
 [one-time update instructions](#one-time-update-from-091) instead of using
 the normal APK.
+
+## What changed in 2.0
+
+The default **Reaction time** is now **120 ms**. MangaLens keeps your saved
+value. Local analysis can start after 40 ms of stillness, leaving time to
+find the balloons before the first answer arrives. These are scheduling
+thresholds. Actual translation time depends on the page, phone and provider.
+
+To measure a reading session, open **Tweaks → More options → Diagnostics**.
+The status line reports the time from the last detected movement or manual
+tap to the first nonempty overlay draw. It can include a translated line
+carried over from the previous page. The display may present that frame
+slightly later. After 20 completed automatic pages with cards, **p95** shows
+the time that at least 19 of the last 20 met. If a draw goes unmeasured, the
+status flags it and withholds p95. Manual taps stay out of this window.
+
+See the [release notes](CHANGELOG.md#200) for lettering and scrolling fixes.
 
 ## How it feels
 
@@ -164,7 +181,7 @@ Each line appears once, in the AI's words.
 
 | Provider | Speed | Setup | Notes |
 |---|---|---|---|
-| **Gemini** *(default, recommended)* | first line ~1.5–2 s after you stop | API key — **free tier** | Reads the page image itself the moment you stop scrolling, finds every piece of lettering (balloons, captions, text on the art, sound effects), and streams each line as it is translated — see *AI-first reading* below. Get a key at aistudio.google.com/apikey (the app links you there); a one-tap picker fetches Google's **live model list**, and the default, `gemini-flash-latest`, was chosen by measurement on hard pages. |
+| **Gemini** *(default, recommended)* | streams the first completed line | API key — **free tier** | Reads the page image itself the moment you stop scrolling, finds every piece of lettering (balloons, captions, text on the art, sound effects), and streams each line as it is translated — see *AI-first reading* below. Get a key at aistudio.google.com/apikey (the app links you there); a one-tap picker fetches Google's **live model list**, and the default, `gemini-flash-latest`, was chosen by measurement on hard pages. |
 | **Claude, OpenAI, OpenRouter, any OpenAI-compatible endpoint** | depends on provider and model | API key (a custom endpoint may need only its URL) | The classic path: on-device OCR finds the regions and the AI translates them, streamed balloon by balloon (**AI Vision** sends the page where on-device OCR struggles). |
 
 With every provider, rolling story context, a **persistent glossary** and a
@@ -190,7 +207,7 @@ entered again.
 ### AI-first reading (Gemini)
 
 ```
-Frame differ ──"screen went quiet" (~150 ms)──┬──▶ Gemini reads the page image
+Frame differ ──"screen went quiet" (120 ms by default)──┬──▶ Gemini reads the page image
                                               │     (streamed; 2 racing requests,
                                               │      the slower one cancelled)
                                               │            │ items, one by one:
@@ -213,13 +230,14 @@ Frame differ ──"screen went quiet" (~150 ms)──┬──▶ Gemini reads 
                                   Overlay: each line fades in as it streams
 ```
 
-- **Nothing waits for anything else.** The request goes out about 150 ms
-  after the screen stops moving, before on-device analysis has finished, and
-  the model finds the lettering itself — vertical Japanese, stylised
+- **Reading starts in parallel.** By default Gemini can start reading after
+  120 ms of stillness. With a longer reaction time it can start after
+  150 ms, while painting waits for the full setting. The model finds the
+  lettering itself — vertical Japanese, stylised
   sound effects and handwriting that OCR cannot read at all. Each line is
   painted the moment the model has written it, dialogue first in reading
-  order. On hard test pages the first line lands about 1.1–2.3 s after the
-  request; lettering seen at an earlier scroll stop repaints in about 0.3 s.
+  order. On earlier hard test pages the first line took about 1.1–2.3 s
+  after the request. Provider and connection times vary.
   Two identical requests race (the second goes out once the first has
   finished uploading, so it never slows it) and the slower is cancelled,
   which cuts Google's occasional multi-second stalls; after a rate limit
@@ -274,7 +292,7 @@ Frame differ ──"screen went quiet" (~150 ms)──┬──▶ Gemini reads 
 MediaProjection (screen capture)
         │  frames
         ▼
-Frame differ ──"screen went quiet"──▶ Page analysis, started ~150 ms after the
+Frame differ ──"screen went quiet"──▶ Page analysis, as early as 40 ms after the
         │                              last motion and thrown away if it resumes:
    scroll detected                       ML Kit OCR (KO/JA/ZH race, winner pinned)
         │                             ∥ Balloon + panel finder (page pixels)
@@ -304,17 +322,12 @@ Frame differ ──"screen went quiet"──▶ Page analysis, started ~150 ms a
 
 Key details:
 
-- **The page is read before the reader has provably stopped**: OCR and
-  balloon detection are the slow half of a pass and need nothing but the
-  frame, so they start about 150 ms after the last motion, while the loop is
-  still waiting out the stability window that keeps a brief pause from
-  flashing cards. Any motion in between throws the reading away; otherwise,
-  by the time the window closes the page is usually already read and only
-  translation remains. OCR and balloon detection run side by side rather
-  than one after the other, and a balloon OCR read nothing in is cropped
-  from the full-resolution frame, enlarged, and read again on its own —
-  ML Kit misses small and stylized lettering it reads fine at twice the
-  size.
+- **Local read-ahead.** OCR and balloon detection can start as early as
+  40 ms after the last motion. If the screen moves again, that reading is
+  dropped. A pending frame gets checked before the app uses an earlier
+  reading. OCR and balloon detection run side by side. A balloon with no
+  recognized text gets a second look at an enlarged crop of the original
+  full-resolution frame.
 - **Streamed AI rendering, no draft**: the AI reply is streamed and parsed
   as it arrives, so each balloon is painted the moment the model finishes
   writing it, in reading order — the page fills in balloon by balloon

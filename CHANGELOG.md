@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0
+
+**Faster starts after scrolling, cleaner lettering and a way to measure the first translation on your own phone.**
+
+Install **MangaLens.apk** to update an official release from 0.9.2 onward. Your settings and keys stay in place. If you still have 0.9.1, follow the [one-time update instructions](https://github.com/mkisontop/MangaLens/blob/v2.0.0/README.md#one-time-update-from-091).
+
+- **Faster starts.** Local page analysis can begin 40 ms after the last movement. The default reaction time drops from 350 ms to 120 ms. Your saved setting still applies. Fresh dialogue also needs a response from your AI provider.
+- **More reliable page turns.** A frame waiting to be checked holds up the previous page. New motion cancels stale work. The reader checks for a clean frame after clearing old translations.
+- **Cleaner bubbles.** Long words wrap at the edge, and captions make room for nearby balloons. The renderer reuses unchanged lettering as new answers stream in. Textured balloons keep their gradients without bringing back the original ink.
+- **Less repeated work.** The app reuses successful recognition results during language selection, processes balloon masks more efficiently and stops reading completed streams promptly.
+- **Timing on your phone.** Open **Tweaks → More options → Diagnostics** for the first visible draw time. After 20 completed automatic pages with text, p95 shows the time that 19 of the last 20 met. Missing measurements are flagged.
+
+The update keeps the AI-only translation providers, scroll memory, auto-scroll and Dark gaps from 1.1.4. Android 8 or later and an arm64 device are required.
+
 ## 1.1.4
 
 Dark gaps ride the page smoothly while you scroll.
