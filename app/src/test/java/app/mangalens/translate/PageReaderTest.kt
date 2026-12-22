@@ -598,6 +598,35 @@ class PageReaderTest {
     }
 
     @Test
+    fun `a late primary overload cannot restart an exhausted fallback chain`() = runBlocking {
+        val finalModel = "gemini-flash-lite-latest"
+        val finalAttempt = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, model, _ ->
+            if (call == 0) {
+                finalAttempt.await()
+                // Let the reader process the last stand-in's failure first.
+                delay(100)
+            }
+            if (model == finalModel) finalAttempt.complete(Unit)
+            throw GeminiHttpException(503, "The model is overloaded.")
+        }
+        try {
+            withTimeout(5_000) {
+                reader(transport, race = 2, staggerMs = 0, retryMs = 50).read(page(), SourceLang.JA)
+            }
+            fail("expected the overload to fail the read")
+        } catch (e: GeminiHttpException) {
+            assertEquals(503, e.code)
+        }
+        val models = transport.calls.map { it.first }
+        assertEquals(2, models.count { it == settings.model })
+        assertEquals(
+            listOf("gemini-3.6-flash", "gemini-3.5-flash", finalModel, finalModel),
+            models.filterNot { it == settings.model },
+        )
+    }
+
+    @Test
     fun `a dropped connection is tried again after a pause`() = runBlocking {
         val transport = FakeTransport { call, _, onDelta ->
             if (call < 2) throw IOException("unexpected end of stream")

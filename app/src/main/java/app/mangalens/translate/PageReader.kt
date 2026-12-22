@@ -243,7 +243,6 @@ class PageReader internal constructor(
         var winner = -1
         var retried = false
         var failed = 0
-        val failedIds = HashSet<Int>()
         val failures = ArrayList<Throwable>()
         fun crown(id: Int) {
             winner = id
@@ -273,7 +272,6 @@ class PageReader internal constructor(
                         if (ev.id == winner) throw ev.error
                         if (winner >= 0) continue
                         failed++
-                        failedIds += ev.id
                         val m = asked[ev.id]
                         // A stand-in Google has since retired is passed over
                         // like an overloaded one; the model asked for going
@@ -282,20 +280,24 @@ class PageReader internal constructor(
                         if (!gone) failures += ev.error
                         if (overloaded(ev.error)) GeminiApi.strain(m)
                         if ((overloaded(ev.error) || gone) && m == current) GeminiApi.relief(m)?.let { current = it }
+                        // An older request can fail after every stand-in has
+                        // already failed. Only a new model gets an immediate
+                        // attempt. Repeating the last model uses the one
+                        // delayed retry below, regardless of failure order.
+                        val untried = current !in asked
                         if (failed < contenders.size) {
                             // The rest of the race is still out, but on a model
                             // Google has just turned away: it is as likely to be
                             // turned away, or kept waiting, as this one was. The
                             // stand-in joins now rather than once they have all
                             // failed; whichever answers first still wins.
-                            val standIn = (overloaded(ev.error) || gone) && current != m && spares == 0 &&
-                                contenders.indices.none { it !in failedIds && asked[it] == current }
+                            val standIn = (overloaded(ev.error) || gone) && untried && spares == 0
                             if (standIn) launchContender()
                         } else {
                             when {
                                 !gone && !transient(ev.error) -> throw worst(failures)
                                 spares > 0 -> releaseSpares()
-                                current != m -> {
+                                untried -> {
                                     spares = 1
                                     sparesIn(0)
                                 }
