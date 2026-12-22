@@ -1,10 +1,12 @@
 package app.mangalens.capture
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -1980,6 +1982,11 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     }
 
     private fun updateNotification() {
+        // The user can deny or revoke notification access while reading.
+        // Only skip the optional update, never the initial startForeground.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
         runCatching { NotificationManagerCompat.from(this).notify(NOTIF_ID, buildNotification()) }
     }
 
