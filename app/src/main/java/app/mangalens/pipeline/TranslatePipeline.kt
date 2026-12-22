@@ -374,10 +374,9 @@ class TranslatePipeline(
         // off, the model's own lines are that evidence: the resolver only
         // letters into a balloon an item lies in, and only one BalloonTrust
         // finds holding nothing but that lettering.
+        val readable = lines.readableLines()
         val detected = scan.balloons.filter { b ->
-            !b.partial || pending || lines.any { l ->
-                Script.clean(l.text).length >= 2 && b.box.contains(l.box.centerX(), l.box.centerY())
-            }
+            !b.partial || pending || readable.any { l -> b.box.contains(l.box.centerX(), l.box.centerY()) }
         }
         val balloons = detected.map { it.box }
         val bubbles = BubbleGrouper.group(
@@ -387,12 +386,9 @@ class TranslatePipeline(
         // Raw OCR lines, kept for anchoring the vision model's unanchored
         // answers by their text — the lines know where the text physically
         // is even when they never survived into a region.
-        val anchorLines = ocrResult.lines.mapNotNull { l ->
-            val cleaned = Script.clean(l.text)
-            if (cleaned.length < 2) return@mapNotNull null
-            if (l.box.bottom <= ignoreTop || l.box.top >= bitmap.height - ignoreBottom) return@mapNotNull null
-            if (exclusions.any { Rect.intersects(it, l.box) }) return@mapNotNull null
-            OcrLine(cleaned, l.box, l.vertical)
+        val anchorLines = readable.filter { l ->
+            l.box.bottom > ignoreTop && l.box.top < bitmap.height - ignoreBottom &&
+                exclusions.none { Rect.intersects(it, l.box) }
         }
         // Each count answers a different question when a balloon comes back
         // untranslated: whether OCR read anything, whether the balloon was seen
@@ -420,10 +416,9 @@ class TranslatePipeline(
         first: OcrEngine.Result,
         settings: AppSettings,
     ): List<OcrLine> = coroutineScope {
+        val readable = first.lines.readableLines()
         val unread = balloons.filter { b ->
-            first.lines.none { l ->
-                Script.clean(l.text).length >= 2 && b.box.contains(l.box.centerX(), l.box.centerY())
-            }
+            readable.none { l -> b.box.contains(l.box.centerX(), l.box.centerY()) }
         }.sortedByDescending { it.box.width().toLong() * it.box.height() }.take(MAX_REREAD)
         if (unread.isEmpty()) return@coroutineScope emptyList()
         val lang: SourceLang? = when {
@@ -446,12 +441,7 @@ class TranslatePipeline(
         val scale = (REREAD_SHORT_SIDE / minOf(crop.width(), crop.height())).coerceIn(1.5f, 3f)
         val w = (crop.width() * scale).toInt()
         val h = (crop.height() * scale).toInt()
-        val src = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
-        val scaled = Bitmap.createScaledBitmap(src, w, h, true)
-        if (scaled !== src) src.recycle()
-        // Light lettering on a dark box reads far better with the polarity
-        // flipped back to what the recognizers expect.
-        val input = if (b.inverted) invert(scaled) else scaled
+        val input = OcrCrops.scaled(bitmap, crop, w, h, b.inverted)
         return try {
             ocr.recognizeRegion(input, lang).mapNotNull { l ->
                 val box = Rect(
@@ -463,18 +453,13 @@ class TranslatePipeline(
                 if (box.width() < 2 || box.height() < 2) null else OcrLine(l.text, box, l.vertical)
             }
         } finally {
-            if (input !== scaled) input.recycle()
-            scaled.recycle()
+            input.recycle()
         }
     }
 
-    private fun invert(src: Bitmap): Bitmap {
-        val w = src.width
-        val h = src.height
-        val px = IntArray(w * h)
-        src.getPixels(px, 0, w, 0, 0, w, h)
-        for (i in px.indices) px[i] = px[i] xor 0x00FFFFFF
-        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    private fun List<OcrLine>.readableLines() = mapNotNull { line ->
+        val text = Script.clean(line.text)
+        if (text.length < 2) null else OcrLine(text, line.box, line.vertical)
     }
 
     /**
@@ -569,6 +554,7 @@ class TranslatePipeline(
         useVision: Boolean,
     ): PageResult {
         val vision = VisionLlmEngine(settings, glossary, cast)
+        val artwork = PageArtwork(bitmap, detected)
 
         // Straight to the answer when it is already cached (re-reads,
         // scroll-backs, peeks): no network. The key is the page's content —
@@ -579,7 +565,7 @@ class TranslatePipeline(
         if (pageKey != null) {
             visionCacheGet(pageKey, bubbles, bitmap.width, bitmap.height)?.let { cached ->
                 return PageResult(
-                    toRender(bitmap, cached, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions, detected),
+                    toRender(artwork, cached, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions),
                     vision.label, null,
                 )
             }
@@ -587,7 +573,7 @@ class TranslatePipeline(
             val ns = vision.cacheNamespace.removePrefix("Vision:")
             val dialogue = bubbles.filter { it.kind == BubbleKind.DIALOGUE }
             if (dialogue.isNotEmpty() && translation.fullyCached(ns, ocrResult.lang, dialogue.map { it.text })) {
-                return aiTextTranslate(bitmap, bubbles, ocrResult.lang, settings, detected)
+                return aiTextTranslate(artwork, bubbles, ocrResult.lang, settings)
             }
         }
 
@@ -603,7 +589,7 @@ class TranslatePipeline(
                     { vb ->
                         streamed.add(vb)
                         fromImage = toRender(
-                            bitmap, streamed.toList(), bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions, detected,
+                            artwork, streamed, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions,
                         )
                         emit(PageResult(fromImage, vision.label, null))
                     }
@@ -627,7 +613,7 @@ class TranslatePipeline(
                         pageKey?.let { visionCachePut(it, bubbles, complete, bitmap.width, bitmap.height) }
                     }
                     return PageResult(
-                        toRender(bitmap, complete, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions, detected),
+                        toRender(artwork, complete, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions),
                         vision.label, null,
                         failure = gap.failure?.let(AiFailure::cause),
                         alert = gap.failure?.takeIf(AiFailure::keyRejected)?.let { vision.label + " rejected the API key — check it in MangaLens" },
@@ -648,7 +634,7 @@ class TranslatePipeline(
         val onProgress: (suspend (List<RenderBubble>) -> Unit)? = onPartial?.let { emit ->
             { rendered -> emit(PageResult(UpgradeMerge.merge(fromImage, rendered), vision.label, null)) }
         }
-        val text = aiTextTranslate(bitmap, bubbles, ocrResult.lang, settings, detected, onProgress)
+        val text = aiTextTranslate(artwork, bubbles, ocrResult.lang, settings, onProgress)
         val shown = UpgradeMerge.merge(fromImage, text.bubbles)
         val failure = imageFailure ?: return text.copy(bubbles = shown)
         return text.copy(
@@ -819,7 +805,7 @@ class TranslatePipeline(
             val lined = withLines()
             val partialShown = resolver.resolve(lettered(streamed))
             val text = try {
-                aiTextTranslate(bitmap, lined.bubbles, lined.ocr.lang, settings, lined.detected)
+                aiTextTranslate(PageArtwork(bitmap, lined.detected), lined.bubbles, lined.ocr.lang, settings)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1045,11 +1031,10 @@ class TranslatePipeline(
     // ---- AI text path (small payloads — slow-internet friendly) ----
 
     private suspend fun aiTextTranslate(
-        bitmap: Bitmap,
+        artwork: PageArtwork,
         bubbles: List<Bubble>,
         lang: SourceLang,
         settings: AppSettings,
-        detected: List<Balloon>,
         onProgress: (suspend (List<RenderBubble>) -> Unit)? = null,
     ): PageResult {
         // Text-only requests can say nothing about a balloon OCR could not
@@ -1068,7 +1053,7 @@ class TranslatePipeline(
                         texts.entries.sortedBy { it.key }.mapNotNull { (k, en) ->
                             val b = bubbles[idx[k]]
                             val gated = JunkFilter.accept(b.text, en) ?: return@mapNotNull null
-                            renderBubble(bitmap, b.box, gated, b.text, b.vertical, b.kind, detected)
+                            artwork.renderBubble(b.box, gated, b.text, b.vertical, b.kind)
                         }
                     )
                 }
@@ -1078,7 +1063,7 @@ class TranslatePipeline(
             val b = bubbles[i]
             val gated = JunkFilter.accept(b.text, outcome.texts.getOrElse(k) { "" })
                 ?: return@mapIndexedNotNull null
-            renderBubble(bitmap, b.box, gated, b.text, b.vertical, b.kind, detected)
+            artwork.renderBubble(b.box, gated, b.text, b.vertical, b.kind)
         }
         return PageResult(rendered, outcome.engineLabel, null)
     }
@@ -1127,15 +1112,16 @@ class TranslatePipeline(
     // ---- vision result mapping ----
 
     private fun toRender(
-        bitmap: Bitmap,
+        artwork: PageArtwork,
         pageBubbles: List<VisionLlmEngine.VisionBubble>,
         ocrBubbles: List<Bubble>,
         ocrLines: List<OcrLine>,
         ignoreTop: Int,
         ignoreBottom: Int,
         exclusions: List<Rect>,
-        detected: List<Balloon>,
     ): List<RenderBubble> {
+        val bitmap = artwork.bitmap
+        val detected = artwork.detected
         val w = bitmap.width
         val h = bitmap.height
         val balloons = detected.map { it.box }
@@ -1149,9 +1135,9 @@ class TranslatePipeline(
             if (!unclaimed.remove(anchor)) return@mapNotNull null
             takenBoxes.add(anchor.box)
             takenText.add(fingerprint(v.en))
-            renderBubble(
-                bitmap, anchor.box, v.en, v.src.ifBlank { anchor.text }, anchor.vertical,
-                if (v.sfx) BubbleKind.SFX else BubbleKind.DIALOGUE, detected,
+            artwork.renderBubble(
+                anchor.box, v.en, v.src.ifBlank { anchor.text }, anchor.vertical,
+                if (v.sfx) BubbleKind.SFX else BubbleKind.DIALOGUE,
             )
         }
 
@@ -1206,9 +1192,9 @@ class TranslatePipeline(
                 return@mapNotNull null
             }
             takenBoxes.add(box)
-            renderBubble(
-                bitmap, box, v.en, original, vertical,
-                if (v.sfx) BubbleKind.SFX else BubbleKind.DIALOGUE, detected,
+            artwork.renderBubble(
+                box, v.en, original, vertical,
+                if (v.sfx) BubbleKind.SFX else BubbleKind.DIALOGUE,
             )
         }
         return anchored + extras
@@ -1323,14 +1309,19 @@ class TranslatePipeline(
 
     // ---- shared rendering ----
 
-    private fun renderBubble(
-        bitmap: Bitmap,
+    // A streamed prefix and the final reply use the same frame. Keep
+    // prepared paper for this dispatch only, after the per-box trust check.
+    private class PageArtwork(val bitmap: Bitmap, val detected: List<Balloon>) {
+        val papers = java.util.IdentityHashMap<Balloon, BalloonFill.Paper>()
+        val backgrounds = HashMap<Rect, Int>()
+    }
+
+    private fun PageArtwork.renderBubble(
         box: Rect,
         translated: String,
         original: String,
         vertical: Boolean,
         kind: BubbleKind,
-        detected: List<Balloon>,
     ): RenderBubble {
         // Art that passed for a balloon — a face, a highlight — is never
         // wiped: only a detection holding nothing but this lettering is.
@@ -1341,7 +1332,8 @@ class TranslatePipeline(
             BalloonTrust.holdsOnly(bitmap, it, listOf(box)) ||
                 BalloonTrust.letteringBlock(bitmap, it)?.let { block -> Rect.intersects(block, box) } == true
         }
-        val bg = if (balloon != null) PageColors.interiorColor(bitmap, balloon) else PageColors.sampleBackground(bitmap, box)
+        val paper = balloon?.let { papers.getOrPut(it) { BalloonFill.prepare(bitmap, it) } }
+        val bg = paper?.color ?: backgrounds.getOrPut(box) { PageColors.sampleBackground(bitmap, box) }
         val textColor = when {
             balloon?.inverted == true -> 0xFFF2F3F7.toInt()
             PageColors.luminance(bg) < 140 -> Color.WHITE
@@ -1349,7 +1341,7 @@ class TranslatePipeline(
         }
         // A gradient or textured balloon is cleaned with its own paper
         // continued under the lettering, not with a flat patch of the average.
-        val fill = balloon?.let { BalloonFill.build(bitmap, it) }
+        val fill = paper?.fill
         return RenderBubble(
             box = Rect(box),
             translated = translated,

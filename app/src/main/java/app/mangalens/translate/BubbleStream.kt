@@ -25,16 +25,20 @@ class BubbleStream(private val key: String = "bubbles") {
     private var arrayFound = false
     private var scan = 0
     private var done = false
+    private var objectStart = -1
+    private var depth = 0
+    private var inString = false
+    private var escaped = false
 
     /** Appends [delta] and returns every entry that became complete with it. */
     fun feed(delta: String): List<JSONObject> {
+        if (done || delta.isEmpty()) return emptyList()
         buf.append(delta)
         return drain()
     }
 
     private fun drain(): List<JSONObject> {
         val out = ArrayList<JSONObject>()
-        if (done) return out
         if (!arrayFound) {
             val k = buf.indexOf("\"$key\"")
             if (k < 0) return out
@@ -51,28 +55,18 @@ class BubbleStream(private val key: String = "bubbles") {
             arrayFound = true
             scan = bracket + 1
         }
-        while (true) {
-            while (scan < buf.length && (buf[scan].isWhitespace() || buf[scan] == ',')) scan++
-            if (scan >= buf.length) return out
-            val c = buf[scan]
-            if (c == ']' || c != '{') {
-                done = true
-                return out
+        // A delta can end halfway through an escape sequence. Keep the
+        // parser state there instead of rescanning the entry on every token.
+        while (scan < buf.length) {
+            val c = buf[scan++]
+            if (depth == 0) {
+                if (c.isWhitespace() || c == ',') continue
+                if (c != '{') {
+                    done = true
+                    break
+                }
+                objectStart = scan - 1
             }
-            val end = matchObject(scan) ?: return out
-            val text = buf.substring(scan, end + 1)
-            scan = end + 1
-            runCatching { JSONObject(text) }.getOrNull()?.let { out.add(it) }
-        }
-    }
-
-    /** Index of the brace closing the object opening at [start], or null if it is still incomplete. */
-    private fun matchObject(start: Int): Int? {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until buf.length) {
-            val c = buf[i]
             if (inString) {
                 when {
                     escaped -> escaped = false
@@ -86,10 +80,23 @@ class BubbleStream(private val key: String = "bubbles") {
                 '{' -> depth++
                 '}' -> {
                     depth--
-                    if (depth == 0) return i
+                    if (depth == 0) {
+                        val text = buf.substring(objectStart, scan)
+                        runCatching { JSONObject(text) }.getOrNull()?.let { out.add(it) }
+                    }
                 }
             }
         }
-        return null
+        // LlmHttp keeps the complete response for validation. Here we
+        // only need to retain the current unfinished entry.
+        if (depth == 0) {
+            buf.setLength(0)
+            scan = 0
+        } else if (objectStart > 0) {
+            buf.delete(0, objectStart)
+            scan -= objectStart
+            objectStart = 0
+        }
+        return out
     }
 }

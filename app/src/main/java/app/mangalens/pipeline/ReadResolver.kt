@@ -50,8 +50,7 @@ internal class ReadResolver(
     private val cut = detected.filter { it.partial }
 
     private val erasures = HashMap<PageItem, Erasure?>()
-    private val fills = IdentityHashMap<Balloon, Bitmap?>()
-    private val interiors = IdentityHashMap<Balloon, Int>()
+    private val papers = IdentityHashMap<Balloon, BalloonFill.Paper>()
 
     /** Each balloon's [BalloonTrust.letteringBlock], null ones too. */
     private val blockCache = IdentityHashMap<Balloon, Rect?>()
@@ -716,7 +715,8 @@ internal class ReadResolver(
     }
 
     private fun inBalloon(first: PageItem, balloon: Balloon, members: List<PageItem>): RenderBubble {
-        val bg = interiors.getOrPut(balloon) { PageColors.interiorColor(bitmap, balloon) }
+        val paper = papers.getOrPut(balloon) { BalloonFill.prepare(bitmap, balloon) }
+        val bg = paper.color
         val textColor = when {
             balloon.inverted -> 0xFFF2F3F7.toInt()
             PageColors.luminance(bg) < 140 -> Color.WHITE
@@ -724,9 +724,7 @@ internal class ReadResolver(
         }
         // A gradient or textured balloon is cleaned with its own paper
         // continued under the lettering, not with a flat patch of the average.
-        val fill = if (fills.containsKey(balloon)) fills[balloon] else {
-            BalloonFill.build(bitmap, balloon).also { fills[balloon] = it }
-        }
+        val fill = paper.fill
         return RenderBubble(
             box = Rect(balloon.box),
             translated = members.joinToString(" ") { it.en.trim() },

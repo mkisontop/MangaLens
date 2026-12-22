@@ -17,6 +17,8 @@ import com.google.mlkit.vision.interfaces.Detector
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognizer
 import java.nio.ByteBuffer
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -76,6 +78,71 @@ class OcrEngineTest {
     @Before
     fun startMlKit() {
         MlKitContext.initializeIfNeeded(RuntimeEnvironment.getApplication())
+    }
+
+    @Test
+    fun `a short pinned read competes in the race without reading the page twice`() = runBlocking {
+        val short = mapOf(SourceLang.KO to "안녕", SourceLang.JA to "あい", SourceLang.ZH to "你好")
+        for ((lang, word) in short) {
+            val readers = short.keys.associateWith { Recognizer(reads(if (it == lang) word.repeat(4) else "")) }
+            val engine = OcrEngine { readers.getValue(it) }
+            repeat(2) { assertEquals(lang, engine.recognize(page, SourceLang.AUTO).lang) }
+            readers.getValue(lang).answer = reads(word)
+            val result = engine.recognize(page, SourceLang.AUTO)
+            assertEquals(lang, result.lang)
+            assertEquals(word, result.lines.single().text)
+            for ((script, reader) in readers) assertEquals("$script on a short $lang page", 3, reader.reads)
+        }
+    }
+
+    @Test
+    fun `a failed pinned recognizer can still retry and win`() = runBlocking {
+        val ja = Recognizer(reads("あいつが来たのか"))
+        val engine = OcrEngine { if (it == SourceLang.JA) ja else Recognizer(reads("")) }
+        repeat(2) { assertEquals(SourceLang.JA, engine.recognize(page, SourceLang.AUTO).lang) }
+        val success = ja.answer
+        ja.answer = {
+            if (ja.reads == 3) Tasks.forException(IllegalStateException("temporary failure")) else success()
+        }
+        assertEquals(SourceLang.JA, engine.recognize(page, SourceLang.AUTO).lang)
+        assertEquals(4, ja.reads)
+    }
+
+    @Test
+    fun `an already cancelled crop never reaches ML Kit`() = runBlocking {
+        val reader = Recognizer(reads("あい"))
+        val engine = OcrEngine { reader }
+        launch {
+            cancel()
+            engine.recognizeRegion(page, SourceLang.JA)
+        }.join()
+        assertEquals(0, reader.reads)
+    }
+
+    @Test
+    fun `a cancelled crop stays alive until recognition finishes and publishes nothing`() = runBlocking {
+        val pending = TaskCompletionSource<Text>()
+        val reader = Recognizer { pending.task }
+        val engine = OcrEngine { reader }
+        var released = false
+        var published = false
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                engine.recognizeRegion(page, SourceLang.JA)
+                published = true
+            } finally {
+                released = true
+            }
+        }
+        assertEquals(1, reader.reads)
+        job.cancel()
+        yield()
+        val releasedEarly = released
+        pending.setResult(reads("あい")().result)
+        job.join()
+        assertFalse(releasedEarly)
+        assertTrue(released)
+        assertFalse(published)
     }
 
     /**

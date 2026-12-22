@@ -9,6 +9,7 @@ import android.graphics.RectF
 import app.mangalens.settings.SourceLang
 import java.io.ByteArrayOutputStream
 import java.io.File
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,6 +39,17 @@ class BalloonFinderTest {
     }
     private val white = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val black = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+
+    @Test
+    fun `uneven cells preserve luminance means and extremes`() {
+        // The 5 columns map to widths 2, 2, 1 and the 3 rows to heights 2, 1.
+        val pixels = IntArray(15) { Color.rgb(it, it, it) }
+        val bitmap = Bitmap.createBitmap(pixels, 5, 3, Bitmap.Config.ARGB_8888)
+        val planes = BalloonFinder.Planes.of(bitmap, 3, 2)
+        assertArrayEquals(intArrayOf(3, 5, 6, 10, 12, 14), planes.mean)
+        assertArrayEquals(intArrayOf(0, 2, 4, 10, 12, 14), planes.min)
+        assertArrayEquals(intArrayOf(6, 8, 9, 11, 13, 14), planes.max)
+    }
 
     /** Diagonal hatching, as heavy screentone reads to the detector. */
     private fun hatch(canvas: Canvas, area: Rect) {

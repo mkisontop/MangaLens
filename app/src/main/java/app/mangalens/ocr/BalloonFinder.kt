@@ -117,6 +117,9 @@ object BalloonFinder {
      */
     private const val DARK_CEILING = 150
 
+    /** Upper limit (exclusive) for the panel detector's solid black gutters. */
+    private const val SOLID_DARK = 90
+
     /**
      * A cell that is neither paper nor ink and varies little within itself
      * is shading, colour or a soft gradient — the texture of drawn art, and
@@ -233,38 +236,43 @@ object BalloonFinder {
         if (w < 16 || h < 16) return PageScan(emptyList(), emptyList())
 
         val planes = Planes.of(bitmap, w, h)
+        // A screen entirely made of gutter cells of one polarity cannot
+        // hold a panel or any lettering of the opposite polarity.
+        if (planes.min.all { it >= PAPER_FLOOR } || planes.max.all { it < SOLID_DARK }) {
+            return PageScan(emptyList(), emptyList())
+        }
         val n = w * h
         val light = BooleanArray(n)
         val dark = BooleanArray(n)
-        val darkInterior = BooleanArray(n)
-        val tinted = BooleanArray(n)
+        val open = BooleanArray(n)
+        val darkOpen = BooleanArray(n)
+        val tintedOpen = BooleanArray(n)
         val paper = BooleanArray(n)
-        val inkWall = BooleanArray(n)
         val solidDark = BooleanArray(n)
         val edge = BooleanArray(n)
         val flatMid = BooleanArray(n)
         val flatDim = BooleanArray(n)
+        val flatTint = BooleanArray(n)
         for (i in 0 until n) {
             val mean = planes.mean[i]
             val lo = planes.min[i]
             val hi = planes.max[i]
             light[i] = mean >= LIGHT
             dark[i] = mean < DARK
-            darkInterior[i] = mean <= INVERTED_INTERIOR
-            tinted[i] = mean >= TINTED_INTERIOR
             paper[i] = lo >= PAPER_FLOOR
-            inkWall[i] = hi >= DARK_CEILING
-            solidDark[i] = hi < 90
+            // The light flood may only enter paper. Even a single ink
+            // pixel in a cell keeps a hairline outline intact.
+            open[i] = light[i] && paper[i]
+            darkOpen[i] = mean <= INVERTED_INTERIOR && hi < DARK_CEILING
+            tintedOpen[i] = mean >= TINTED_INTERIOR && lo >= DARK
+            solidDark[i] = hi < SOLID_DARK
             // A drawn line: solid ink, or a cell straddling light and dark.
-            edge[i] = lo < 90 || hi - lo >= 100
+            edge[i] = lo < SOLID_DARK || hi - lo >= 100
             val flat = hi - lo <= FLAT_CONTRAST
             flatMid[i] = flat && mean in DARK until LIGHT
             flatDim[i] = flat && mean in (INVERTED_INTERIOR + 1) until LIGHT
+            flatTint[i] = flat && mean in DARK until TINTED_INTERIOR
         }
-        // The light flood may only enter paper: a cell holding any ink at
-        // all is a wall. Lettering fattens by up to a cell each side, which
-        // hole-filling gives back.
-        val open = BooleanArray(n) { light[it] && paper[it] }
         val geom = Geometry(w, h, scale, bitmap, ignoreTopPx, ignoreBottomPx, exclusions)
 
         // Components within one pass are disjoint by construction; only the
@@ -295,15 +303,12 @@ object BalloonFinder {
         // blue fills, every other gate stays, and anything the white pass
         // already found dedupes away. Paper here is anything without real
         // ink in it, since the fill itself sits under the paper floor.
-        val tintedOpen = BooleanArray(n) { tinted[it] && planes.min[it] >= DARK }
-        val flatTint = BooleanArray(n) { (planes.max[it] - planes.min[it] <= FLAT_CONTRAST) && planes.mean[it] in DARK until TINTED_INTERIOR }
         add(sweep(Pass(tintedOpen, dark, flatTint, MIN_FILL, inverted = false, allowEdge = false), geom))
 
         // Third pass, polarity flipped: the black narration and flashback
         // boxes whose interior is exactly what the light model calls ink, so
         // the first two passes cannot see them at all — those boxes simply
         // went untranslated on every flashback page.
-        val darkOpen = BooleanArray(n) { darkInterior[it] && !inkWall[it] }
         add(sweep(Pass(darkOpen, light, flatDim, MIN_FILL, inverted = true, allowEdge = false), geom))
 
         val balloons = dropContainers(out)
@@ -329,10 +334,14 @@ object BalloonFinder {
                 val srcH = bitmap.height
                 val n = w * h
                 val sum = IntArray(n)
-                val cnt = IntArray(n)
+                // Cell coverage is separable. Count source columns and
+                // rows once instead of incrementing a counter per pixel.
+                val widths = IntArray(w)
+                val heights = IntArray(h)
                 val lo = IntArray(n) { 255 }
                 val hi = IntArray(n)
                 val cxOf = IntArray(srcW) { (it.toLong() * w / srcW).toInt().coerceAtMost(w - 1) }
+                for (cx in cxOf) widths[cx]++
                 val band = min(srcH, max(1, (1 shl 20) / max(1, srcW)))
                 val px = IntArray(srcW * band)
                 var y = 0
@@ -341,6 +350,7 @@ object BalloonFinder {
                     bitmap.getPixels(px, 0, srcW, 0, y, srcW, rows)
                     for (r in 0 until rows) {
                         val cy = ((y + r).toLong() * h / srcH).toInt().coerceAtMost(h - 1)
+                        heights[cy]++
                         val cellRow = cy * w
                         val srcRow = r * srcW
                         for (x in 0 until srcW) {
@@ -348,26 +358,25 @@ object BalloonFinder {
                             val lum = ((p shr 16 and 0xFF) * 299 + (p shr 8 and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
                             val i = cellRow + cxOf[x]
                             sum[i] += lum
-                            cnt[i]++
                             if (lum < lo[i]) lo[i] = lum
                             if (lum > hi[i]) hi[i] = lum
                         }
                     }
                     y += rows
                 }
-                val mean = IntArray(n)
                 for (i in 0 until n) {
-                    if (cnt[i] > 0) {
-                        mean[i] = sum[i] / cnt[i]
+                    val count = widths[i % w] * heights[i / w]
+                    if (count > 0) {
+                        sum[i] /= count
                     } else {
                         // No source pixel landed here; only possible when the
                         // page is smaller than the grid. Read it as blank paper.
-                        mean[i] = 255
+                        sum[i] = 255
                         lo[i] = 255
                         hi[i] = 255
                     }
                 }
-                return Planes(w, h, mean, lo, hi)
+                return Planes(w, h, sum, lo, hi)
             }
         }
     }
@@ -401,7 +410,10 @@ object BalloonFinder {
         val ignoreTopPx: Int,
         val ignoreBottomPx: Int,
         val exclusions: List<Rect>,
-    )
+    ) {
+        // Private to this scan, reused across the five sequential passes.
+        val flood = Flood(w * h)
+    }
 
     /**
      * One connected-component sweep over [pass]. A find that is the same
@@ -412,62 +424,46 @@ object BalloonFinder {
         val h = g.h
         val open = pass.open
         val out = ArrayList<Balloon>()
-        val seen = BooleanArray(w * h)
-        val stack = IntArray(w * h)
-        val cells = IntArray(w * h)
+        val flood = g.flood
+        flood.seen.fill(false)
+        val cells = flood.cells
         val minArea = (MIN_AREA * w * h).toInt().coerceAtLeast(24)
         val maxArea = (MAX_AREA * w * h).toInt()
         val partialMaxArea = (PARTIAL_MAX_AREA * w * h).toInt()
 
         for (start in open.indices) {
-            if (!open[start] || seen[start]) continue
+            if (!open[start] || flood.seen[start]) continue
+            val count = flood.collect(start, open, w)
+            if (count < minArea || count > maxArea) continue
 
-            // Flood the region. Iterative: a full-page background component
-            // would blow a recursive stack.
-            var top = 0
-            stack[top++] = start
-            seen[start] = true
-            var count = 0
+            // Skip geometry entirely for tiny flecks and the page background.
             var minX = w
             var maxX = 0
             var minY = h
             var maxY = 0
-            var edges = 0
-
-            while (top > 0) {
-                val idx = stack[--top]
-                val x = idx % w
-                val y = idx / w
-                cells[count++] = idx
+            for (k in 0 until count) {
+                val x = cells[k] % w
+                val y = cells[k] / w
                 if (x < minX) minX = x
                 if (x > maxX) maxX = x
                 if (y < minY) minY = y
                 if (y > maxY) maxY = y
-                if (x == 0) edges = edges or 1
-                if (y == 0) edges = edges or 2
-                if (x == w - 1) edges = edges or 4
-                if (y == h - 1) edges = edges or 8
-
-                if (x > 0) push(stack, top, idx - 1, open, seen)?.let { top = it }
-                if (x < w - 1) push(stack, top, idx + 1, open, seen)?.let { top = it }
-                if (y > 0) push(stack, top, idx - w, open, seen)?.let { top = it }
-                if (y < h - 1) push(stack, top, idx + w, open, seen)?.let { top = it }
             }
-
-            // The page background — either polarity — is huge and runs to the
-            // edge. A balloon the edge cuts through also runs to it, but only
-            // to one edge, and stays a modest share of the screen.
+            // Only modest components touching a single edge may be partial.
+            var edges = 0
+            if (minX == 0) edges++
+            if (minY == 0) edges++
+            if (maxX == w - 1) edges++
+            if (maxY == h - 1) edges++
             val partial = edges != 0
-            if (partial) {
-                if (!pass.allowEdge || Integer.bitCount(edges) != 1 || count > partialMaxArea) continue
-            }
-            if (count < minArea || count > maxArea) continue
+            if (partial && (!pass.allowEdge || edges != 1 || count > partialMaxArea)) continue
 
             val boxW = maxX - minX + 1
             val boxH = maxY - minY + 1
             if (boxW < 10 || boxH < 10) continue
             val boxArea = boxW * boxH
             val rawFill = count.toFloat() / boxArea
+            if (rawFill > MAX_FILL || rawFill < pass.minFill * RAW_FILL_SLACK) continue
             // Extreme slivers are panel highlights, not balloons.
             val ratio = boxW.toFloat() / boxH
             if (ratio > 12f || ratio < 1f / 12f) continue
@@ -483,7 +479,8 @@ object BalloonFinder {
             // very text it exists to erase. Anything enclosed by interior is
             // interior: flood the complement from the box border and claim
             // whatever it cannot reach.
-            fillHoles(mask, boxW, boxH)
+            // The component is now in mask. Its queue can hold the complement.
+            fillHoles(mask, boxW, boxH, stack = cells)
 
             val accepted = judge(mask, boxW, boxH, minX, minY, rawFill, pass, g)
             if (!accepted) continue
@@ -592,7 +589,7 @@ object BalloonFinder {
         val gw = min(g.w, minX + boxW + r + 1) - x0
         val gh = min(g.h, minY + boxH + r + 1) - y0
         val n = gw * gh
-        val own = BooleanArray(n)
+        val flooded = BooleanArray(n)
         val rowL = IntArray(gh) { gw }
         val rowR = IntArray(gh) { -1 }
         val colT = IntArray(gw) { gh }
@@ -602,7 +599,7 @@ object BalloonFinder {
                 if (!mask[y * boxW + x]) continue
                 val ex = x + minX - x0
                 val ey = y + minY - y0
-                own[ey * gw + ex] = true
+                flooded[ey * gw + ex] = true
                 rowL[ey] = min(rowL[ey], ex)
                 rowR[ey] = max(rowR[ey], ex)
                 colT[ex] = min(colT[ex], ey)
@@ -615,10 +612,10 @@ object BalloonFinder {
             x in rowL[y]..rowR[y] || y in colT[x]..colB[x]
         }
         val reach = dilate(hull, gw, gh, r + 1)
-        val flooded = own.copyOf()
-        val stack = IntArray(n)
+        // The component queue is free until the next sweep iteration.
+        val stack = g.flood.cells
         var top = 0
-        for (i in 0 until n) if (own[i]) stack[top++] = i
+        for (i in 0 until n) if (flooded[i]) stack[top++] = i
         fun flood(i: Int) {
             if (!flooded[i] && reach[i] && back[(i / gw + y0) * g.w + i % gw + x0]) {
                 flooded[i] = true
@@ -633,7 +630,7 @@ object BalloonFinder {
             if (i >= gw) flood(i - gw)
             if (i + gw < n) flood(i + gw)
         }
-        fillHoles(flooded, gw, gh)
+        fillHoles(flooded, gw, gh, stack)
         var l = gw
         var t = gh
         var rt = -1
@@ -683,95 +680,156 @@ object BalloonFinder {
         for (m in mask) if (m) filled++
         val minCore = max(12, (filled * MIN_PART_SHARE).toInt())
         if (filled < minCore * 2) return null
-        val dist = distanceTransform(mask, boxW, boxH)
-        val maxR = min(boxW, boxH) / 4
-        val eroded = BooleanArray(mask.size)
-        for (r in 1..maxR) {
-            var any = false
+        val (r, eroded) = erodeToSplit(mask, boxW, boxH, minCore) ?: return null
+        // Flood just the winning radius, keeping row-major core order for
+        // deterministic ties when growing across the neck.
+        val cores = components(eroded, boxW, minCore)
+        val owner = grow(mask, boxW, boxH, cores)
+        val parts = cores.indices.map { k ->
+            var l = boxW
+            var t = boxH
+            var rgt = -1
+            var btm = -1
             for (i in mask.indices) {
-                eroded[i] = mask[i] && dist[i] > r
-                if (eroded[i]) any = true
-            }
-            if (!any) return null
-            val cores = components(eroded, boxW, boxH).filter { it.size >= minCore }
-            if (cores.size < 2) continue
-
-            val owner = grow(mask, boxW, boxH, cores)
-            val parts = cores.indices.map { k ->
-                var l = boxW
-                var t = boxH
-                var rgt = -1
-                var btm = -1
-                for (i in mask.indices) {
-                    if (owner[i] != k) continue
-                    val x = i % boxW
-                    val y = i / boxW
-                    if (x < l) l = x
-                    if (x > rgt) rgt = x
-                    if (y < t) t = y
-                    if (y > btm) btm = y
-                }
-                Rect(l, t, rgt + 1, btm + 1)
-            }
-            // The neck between the parts must be narrow next to the parts
-            // themselves, and the erosion that found it shallow: a wide
-            // waist is one balloon's shape, not two balloons' contact.
-            var neck = 0
-            for (i in mask.indices) {
-                val o = owner[i]
-                if (o < 0) continue
+                if (owner[i] != k) continue
                 val x = i % boxW
-                if (x + 1 < boxW && owner[i + 1] >= 0 && owner[i + 1] != o) neck++
-                if (i + boxW < mask.size && owner[i + boxW] >= 0 && owner[i + boxW] != o) neck++
+                val y = i / boxW
+                if (x < l) l = x
+                if (x > rgt) rgt = x
+                if (y < t) t = y
+                if (y > btm) btm = y
             }
-            val narrowest = parts.minOf { min(it.width(), it.height()) }
-            if (neck > narrowest * MAX_NECK_RATIO) return null
-            if (r > narrowest * 0.3f) return null
+            Rect(l, t, rgt + 1, btm + 1)
+        }
+        // The neck between the parts must be narrow next to the parts
+        // themselves, and the erosion that found it shallow: a wide
+        // waist is one balloon's shape, not two balloons' contact.
+        var neck = 0
+        for (i in mask.indices) {
+            val o = owner[i]
+            if (o < 0) continue
+            val x = i % boxW
+            if (x + 1 < boxW && owner[i + 1] >= 0 && owner[i + 1] != o) neck++
+            if (i + boxW < mask.size && owner[i + boxW] >= 0 && owner[i + boxW] != o) neck++
+        }
+        val narrowest = parts.minOf { min(it.width(), it.height()) }
+        if (neck > narrowest * MAX_NECK_RATIO) return null
+        if (r > narrowest * 0.3f) return null
 
-            val masks = ArrayList<BooleanArray>(parts.size)
-            for ((k, box) in parts.withIndex()) {
-                val pw = box.width()
-                val ph = box.height()
-                if (pw < 10 || ph < 10) return null
-                val pm = BooleanArray(pw * ph)
-                var raw = 0
-                for (y in 0 until ph) {
-                    for (x in 0 until pw) {
-                        val i = (box.top + y) * boxW + (box.left + x)
-                        if (owner[i] == k) {
-                            pm[y * pw + x] = true
-                            raw++
-                        }
+        val masks = ArrayList<BooleanArray>(parts.size)
+        for ((k, box) in parts.withIndex()) {
+            val pw = box.width()
+            val ph = box.height()
+            if (pw < 10 || ph < 10) return null
+            val pm = BooleanArray(pw * ph)
+            var raw = 0
+            for (y in 0 until ph) {
+                for (x in 0 until pw) {
+                    val i = (box.top + y) * boxW + (box.left + x)
+                    if (owner[i] == k) {
+                        pm[y * pw + x] = true
+                        raw++
                     }
                 }
-                val ratio = pw.toFloat() / ph
-                if (ratio > 12f || ratio < 1f / 12f) return null
-                // Each part is a hole-filled shape already; its raw fill is
-                // the same share, and the gates ask each part to be a balloon
-                // holding lettering of its own.
-                val rawFill = raw.toFloat() / (pw * ph)
-                if (!judge(pm, pw, ph, minX + box.left, minY + box.top, rawFill, pass, g)) return null
-                masks.add(pm)
             }
-            // From here each part is a find like any other: dropped when an
-            // earlier pass already has it, flooded out again when a sealed
-            // pass found it ([balloonOf]), and partial when the frame edge
-            // cuts it. That is judged part by part: the component passed the
-            // edge gate whole, and only the part whose own box runs to that
-            // edge is cut — its partner clear of the edge is on screen whole.
-            val out = ArrayList<Balloon>(parts.size)
-            for ((k, box) in parts.withIndex()) {
-                val px = minX + box.left
-                val py = minY + box.top
-                val pw = box.width()
-                val ph = box.height()
-                if (known.any { sameBalloon(it.box, pageRect(px, py, pw, ph, g)) }) continue
-                val cut = px == 0 || py == 0 || px + pw == g.w || py + ph == g.h
-                out.add(balloonOf(masks[k], pw, ph, px, py, pass, cut, g))
-            }
-            return out
+            val ratio = pw.toFloat() / ph
+            if (ratio > 12f || ratio < 1f / 12f) return null
+            // Each part is a hole-filled shape already; its raw fill is
+            // the same share, and the gates ask each part to be a balloon
+            // holding lettering of its own.
+            val rawFill = raw.toFloat() / (pw * ph)
+            if (!judge(pm, pw, ph, minX + box.left, minY + box.top, rawFill, pass, g)) return null
+            masks.add(pm)
         }
-        return null
+        // From here each part is a find like any other: dropped when an
+        // earlier pass already has it, flooded out again when a sealed
+        // pass found it ([balloonOf]), and partial when the frame edge
+        // cuts it. That is judged part by part: the component passed the
+        // edge gate whole, and only the part whose own box runs to that
+        // edge is cut — its partner clear of the edge is on screen whole.
+        val out = ArrayList<Balloon>(parts.size)
+        for ((k, box) in parts.withIndex()) {
+            val px = minX + box.left
+            val py = minY + box.top
+            val pw = box.width()
+            val ph = box.height()
+            if (known.any { sameBalloon(it.box, pageRect(px, py, pw, ph, g)) }) continue
+            val cut = px == 0 || py == 0 || px + pw == g.w || py + ph == g.h
+            out.add(balloonOf(masks[k], pw, ph, px, py, pass, cut, g))
+        }
+        return out
+    }
+
+    /**
+     * Find the first erosion with two sufficiently large cores. Flooding
+     * every radius scans and allocates for the whole box up to 160 times.
+     * Instead play the erosion backwards. At radius r the live cells are
+     * exactly those whose distance to the outside exceeds r. Each cell
+     * joins the flood once, when its distance bucket becomes live.
+     */
+    internal fun erodeToSplit(mask: BooleanArray, w: Int, h: Int, minCore: Int): Pair<Int, BooleanArray>? {
+        val maxR = min(w, h) / 4
+        if (maxR == 0) return null
+        val dist = distanceTransform(mask, w, h)
+        val heads = IntArray(maxR + 1) { -1 }
+        val next = IntArray(mask.size)
+        for (i in dist.indices) {
+            val r = min(dist[i] - 1, maxR)
+            if (r < 1) continue
+            next[i] = heads[r]
+            heads[r] = i
+        }
+        val cores = CoreSizes(mask.size, minCore)
+        var split = 0
+        for (r in maxR downTo 1) {
+            var i = heads[r]
+            while (i >= 0) {
+                // dist > 1, so all four neighbours are in bounds.
+                cores.add(i, w)
+                i = next[i]
+            }
+            // Cores can grow past the cutoff or merge. Check only after
+            // the complete layer and retain the smallest qualifying r.
+            if (cores.large >= 2) split = r
+        }
+        if (split == 0) return null
+        return split to BooleanArray(mask.size) { dist[it] > split }
+    }
+
+    /** Union by size. A slot is 0 for absent, -size at a root or parent index + 1. */
+    private class CoreSizes(n: Int, private val minCore: Int) {
+        private val tree = IntArray(n)
+        var large = 0
+            private set
+
+        fun add(i: Int, w: Int) {
+            tree[i] = -1
+            if (minCore == 1) large++
+            join(i, i - 1)
+            join(i, i + 1)
+            join(i, i - w)
+            join(i, i + w)
+        }
+
+        private fun root(i: Int): Int {
+            var p = i
+            while (tree[p] > 0) p = tree[p] - 1
+            return p
+        }
+
+        private fun join(i: Int, j: Int) {
+            if (tree[j] == 0) return
+            val a = root(i)
+            val b = root(j)
+            if (a == b) return
+            val big = if (tree[a] <= tree[b]) a else b
+            val small = if (big == a) b else a
+            val combined = -tree[big] - tree[small]
+            if (-tree[small] >= minCore) large--
+            else if (-tree[big] < minCore && combined >= minCore) large++
+            tree[big] = -combined
+            tree[small] = big + 1
+        }
     }
 
     /** 4-neighbour distance from each mask cell to the nearest cell outside it (or the border). */
@@ -804,29 +862,43 @@ object BalloonFinder {
         return d
     }
 
-    /** Connected components (4-neighbour) of [open], each as its cell indices. */
-    private fun components(open: BooleanArray, w: Int, h: Int): List<IntArray> {
-        val seen = BooleanArray(open.size)
-        val stack = IntArray(open.size)
-        val out = ArrayList<IntArray>()
-        val buf = IntArray(open.size)
-        for (start in open.indices) {
-            if (!open[start] || seen[start]) continue
-            var top = 0
-            var count = 0
-            stack[top++] = start
+    /** Breadth-first flood. The queue doubles as the component's cell list. */
+    private class Flood(n: Int) {
+        val seen = BooleanArray(n)
+        val cells = IntArray(n)
+
+        fun collect(start: Int, open: BooleanArray, w: Int): Int {
+            cells[0] = start
             seen[start] = true
-            while (top > 0) {
-                val idx = stack[--top]
-                buf[count++] = idx
-                val x = idx % w
-                val y = idx / w
-                if (x > 0) push(stack, top, idx - 1, open, seen)?.let { top = it }
-                if (x < w - 1) push(stack, top, idx + 1, open, seen)?.let { top = it }
-                if (y > 0) push(stack, top, idx - w, open, seen)?.let { top = it }
-                if (y < h - 1) push(stack, top, idx + w, open, seen)?.let { top = it }
+            var count = 1
+            var head = 0
+            while (head < count) {
+                val i = cells[head++]
+                val x = i % w
+                if (x > 0) count = enqueue(i - 1, open, count)
+                if (x < w - 1) count = enqueue(i + 1, open, count)
+                if (i >= w) count = enqueue(i - w, open, count)
+                if (i + w < open.size) count = enqueue(i + w, open, count)
             }
-            out.add(buf.copyOf(count))
+            return count
+        }
+
+        private fun enqueue(i: Int, open: BooleanArray, count: Int): Int {
+            if (!open[i] || seen[i]) return count
+            seen[i] = true
+            cells[count] = i
+            return count + 1
+        }
+    }
+
+    /** Connected components (4-neighbour) of [open], each as its cell indices. */
+    private fun components(open: BooleanArray, w: Int, minCore: Int): List<IntArray> {
+        val flood = Flood(open.size)
+        val out = ArrayList<IntArray>()
+        for (start in open.indices) {
+            if (!open[start] || flood.seen[start]) continue
+            val count = flood.collect(start, open, w)
+            if (count >= minCore) out.add(flood.cells.copyOf(count))
         }
         return out
     }
@@ -890,9 +962,8 @@ object BalloonFinder {
      * enclosed by flooded cells on all sides; the true outside always touches
      * the bounding box edge.
      */
-    private fun fillHoles(mask: BooleanArray, w: Int, h: Int) {
+    private fun fillHoles(mask: BooleanArray, w: Int, h: Int, stack: IntArray) {
         val outside = BooleanArray(mask.size)
-        val stack = IntArray(mask.size)
         var top = 0
 
         fun seed(idx: Int) {
@@ -974,19 +1045,5 @@ object BalloonFinder {
         val covered = (ix.toLong() * iy).toFloat() / innerArea
         val outerArea = outer.width().toLong() * outer.height()
         return covered > 0.9f && outerArea > innerArea * 1.3f
-    }
-
-    /** Pushes a neighbour if it is unvisited and open to the flood; returns the new stack top. */
-    private fun push(
-        stack: IntArray,
-        top: Int,
-        idx: Int,
-        open: BooleanArray,
-        seen: BooleanArray,
-    ): Int? {
-        if (!open[idx] || seen[idx]) return null
-        seen[idx] = true
-        stack[top] = idx
-        return top + 1
     }
 }

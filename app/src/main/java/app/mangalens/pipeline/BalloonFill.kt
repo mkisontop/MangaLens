@@ -46,19 +46,28 @@ object BalloonFill {
     private const val INK_FREE = 50
 
     /** An opaque [Balloon.maskW] x [Balloon.maskH] fill, or null for a flat balloon. */
-    fun build(bitmap: Bitmap, balloon: Balloon): Bitmap? {
+    fun build(bitmap: Bitmap, balloon: Balloon): Bitmap? = prepare(bitmap, balloon).fill
+
+    internal class Paper(val color: Int, val fill: Bitmap? = null)
+
+    /** Sample the background and inpaint from the same bounded pixel reads. */
+    internal fun prepare(bitmap: Bitmap, balloon: Balloon): Paper {
+        val fallback = if (balloon.inverted) 0xFF17181C.toInt() else Color.WHITE
         val mw = balloon.maskW
         val mh = balloon.maskH
-        if (mw < 2 || mh < 2 || balloon.mask.size < mw * mh) return null
+        if (mw < 1 || mh < 1 || balloon.mask.size < mw.toLong() * mh) return Paper(fallback)
         val src = balloon.box
-        if (src.width() <= 0 || src.height() <= 0) return null
         val clip = Rect(
             src.left.coerceIn(0, bitmap.width),
             src.top.coerceIn(0, bitmap.height),
             src.right.coerceIn(0, bitmap.width),
             src.bottom.coerceIn(0, bitmap.height),
         )
-        if (clip.width() < 2 || clip.height() < 2) return null
+        // An edge fragment cannot support diffusion, but it can still
+        // supply the same paper colour as the original mask-centre sampler.
+        if (mw < 2 || mh < 2 || clip.width() < 2 || clip.height() < 2) {
+            return Paper(PageColors.interiorColor(bitmap, balloon))
+        }
 
         val n = mw * mh
         val sumR = LongArray(n)
@@ -70,10 +79,38 @@ object BalloonFill {
         val cxOf = IntArray(cw) { x -> ((clip.left + x - src.left).toLong() * mw / src.width()).toInt().coerceIn(0, mw - 1) }
         val band = max(1, min(clip.height(), (1 shl 18) / cw))
         val px = IntArray(cw * band)
+        // Preserve the mask-centre sampling grid, even when a clipped
+        // edge maps several samples to the same screen pixel.
+        val stepX = (mw / 48).coerceAtLeast(1)
+        val stepY = (mh / 48).coerceAtLeast(1)
+        var sampleY = 0
+        var totalR = 0
+        var totalG = 0
+        var totalB = 0
+        var samples = 0
         var y = clip.top
         while (y < clip.bottom) {
             val rows = min(band, clip.bottom - y)
             bitmap.getPixels(px, 0, cw, clip.left, y, cw, rows)
+            while (sampleY < mh) {
+                val sy = (src.top + (2 * sampleY + 1) * src.height() / (2 * mh))
+                    .coerceIn(clip.top, clip.bottom - 1)
+                if (sy >= y + rows) break
+                for (cx in 0 until mw step stepX) {
+                    if (!balloon.mask[sampleY * mw + cx]) continue
+                    val sx = (src.left + (2 * cx + 1) * src.width() / (2 * mw))
+                        .coerceIn(clip.left, clip.right - 1)
+                    val p = px[(sy - y) * cw + sx - clip.left]
+                    val lum = luminance(p)
+                    val paper = if (balloon.inverted) lum <= PAPER_DARK else lum >= PAPER_LIGHT
+                    if (!paper) continue
+                    totalR += Color.red(p)
+                    totalG += Color.green(p)
+                    totalB += Color.blue(p)
+                    samples++
+                }
+                sampleY += stepY
+            }
             for (r in 0 until rows) {
                 val cy = ((y + r - src.top).toLong() * mh / src.height()).toInt().coerceIn(0, mh - 1)
                 val cellRow = cy * mw
@@ -99,6 +136,9 @@ object BalloonFill {
             y += rows
         }
 
+        val average = if (samples == 0) fallback else Color.rgb(totalR / samples, totalG / samples, totalB / samples)
+        val color = if (!balloon.inverted && luminance(average) > 190) Color.WHITE else average
+
         val red = FloatArray(n)
         val green = FloatArray(n)
         val blue = FloatArray(n)
@@ -115,61 +155,20 @@ object BalloonFill {
             if (yy > 0) lettered[i - mw] = true
             if (yy < mh - 1) lettered[i + mw] = true
         }
-        val known = BooleanArray(n)
         var knownCount = 0
         for (i in 0 until n) {
-            if (cnt[i] == 0 || lettered[i]) continue
+            if (cnt[i] == 0 || lettered[i]) {
+                cnt[i] = 0
+                continue
+            }
             red[i] = sumR[i].toFloat() / cnt[i]
             green[i] = sumG[i].toFloat() / cnt[i]
             blue[i] = sumB[i].toFloat() / cnt[i]
-            known[i] = true
+            cnt[i] = 1 // Reuse counts as diffusion depths, starting at one for known paper.
             knownCount++
         }
-        if (knownCount < n / 8) return null
-        if (!textured(balloon.mask, known, red, green, blue, mw, mh)) return null
-
-        // Diffuse paper into the cells the lettering covered entirely — and
-        // into the cells outside the balloon, so the stamp's filtered edge
-        // never samples black.
-        val nextR = FloatArray(n)
-        val nextG = FloatArray(n)
-        val nextB = FloatArray(n)
-        val grew = BooleanArray(n)
-        var unknown = n - knownCount
-        var iter = 0
-        while (unknown > 0 && iter < MAX_DIFFUSION) {
-            var any = false
-            for (i in 0 until n) {
-                if (known[i]) continue
-                val x = i % mw
-                val yy = i / mw
-                var sr = 0f
-                var sg = 0f
-                var sb = 0f
-                var k = 0
-                if (x > 0 && known[i - 1]) { sr += red[i - 1]; sg += green[i - 1]; sb += blue[i - 1]; k++ }
-                if (x < mw - 1 && known[i + 1]) { sr += red[i + 1]; sg += green[i + 1]; sb += blue[i + 1]; k++ }
-                if (yy > 0 && known[i - mw]) { sr += red[i - mw]; sg += green[i - mw]; sb += blue[i - mw]; k++ }
-                if (yy < mh - 1 && known[i + mw]) { sr += red[i + mw]; sg += green[i + mw]; sb += blue[i + mw]; k++ }
-                if (k == 0) continue
-                nextR[i] = sr / k
-                nextG[i] = sg / k
-                nextB[i] = sb / k
-                grew[i] = true
-                any = true
-            }
-            if (!any) break
-            for (i in 0 until n) {
-                if (!grew[i]) continue
-                red[i] = nextR[i]
-                green[i] = nextG[i]
-                blue[i] = nextB[i]
-                known[i] = true
-                grew[i] = false
-                unknown--
-            }
-            iter++
-        }
+        if (knownCount < n / 8 || !textured(balloon.mask, cnt, red, green, blue, mw, mh)) return Paper(color)
+        if (knownCount < n) diffuse(cnt, red, green, blue, mw, mh)
 
         val out = IntArray(n)
         for (i in 0 until n) {
@@ -179,39 +178,96 @@ object BalloonFill {
                 blue[i].toInt().coerceIn(0, 255),
             )
         }
-        return Bitmap.createBitmap(out, mw, mh, Bitmap.Config.ARGB_8888)
+        return Paper(color, Bitmap.createBitmap(out, mw, mh, Bitmap.Config.ARGB_8888))
     }
 
-    /** True when the paper well inside the mask varies in colour beyond [FLAT_SPREAD]. */
+    private fun luminance(c: Int) = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
+
+    // The order also fixes floating-point rounding in the colour average.
+    private inline fun neighbours(i: Int, w: Int, n: Int, visit: (Int) -> Unit) {
+        val x = i % w
+        if (x > 0) visit(i - 1)
+        if (x < w - 1) visit(i + 1)
+        if (i >= w) visit(i - w)
+        if (i + w < n) visit(i + w)
+    }
+
+    /**
+     * Grow into lettering and outside the mask in breadth-first order. Only
+     * earlier layers can contribute, so this gives the same synchronous
+     * averages without rescanning the entire mask for each layer.
+     */
+    private fun diffuse(depth: IntArray, red: FloatArray, green: FloatArray, blue: FloatArray, w: Int, h: Int) {
+        val n = w * h
+        val queue = IntArray(n)
+        var tail = 0
+        for (i in depth.indices) {
+            if (depth[i] != 0) continue
+            neighbours(i, w, n) { j -> if (depth[j] == 1) depth[i] = 2 }
+            if (depth[i] == 2) queue[tail++] = i
+        }
+        var head = 0
+        while (head < tail) {
+            val i = queue[head++]
+            val layer = depth[i]
+            var r = 0f
+            var g = 0f
+            var b = 0f
+            var count = 0
+            neighbours(i, w, n) { j ->
+                if (depth[j] == 0) {
+                    if (layer <= MAX_DIFFUSION) {
+                        depth[j] = layer + 1
+                        queue[tail++] = j
+                    }
+                } else if (depth[j] < layer) {
+                    r += red[j]
+                    g += green[j]
+                    b += blue[j]
+                    count++
+                }
+            }
+            red[i] = r / count
+            green[i] = g / count
+            blue[i] = b / count
+        }
+    }
+
+    /** Test exactly the 15th and 85th percentiles, skipping sorts on flat channels. */
     private fun textured(
         mask: BooleanArray,
-        known: BooleanArray,
+        known: IntArray,
         red: FloatArray,
         green: FloatArray,
         blue: FloatArray,
         w: Int,
         h: Int,
     ): Boolean {
-        val rs = ArrayList<Float>()
-        val gs = ArrayList<Float>()
-        val bs = ArrayList<Float>()
+        val interior = IntArray(w * h)
+        var count = 0
         for (y in 1 until h - 1) {
             for (x in 1 until w - 1) {
                 val i = y * w + x
-                if (!known[i] || !mask[i]) continue
+                if (known[i] == 0 || !mask[i]) continue
                 if (!mask[i - 1] || !mask[i + 1] || !mask[i - w] || !mask[i + w]) continue
-                rs.add(red[i])
-                gs.add(green[i])
-                bs.add(blue[i])
+                interior[count++] = i
             }
         }
-        if (rs.size < 8) return false
-        fun spread(values: ArrayList<Float>): Float {
+        if (count < 8) return false
+        val values = FloatArray(count)
+        fun varies(channel: FloatArray): Boolean {
+            var low = 255f
+            var high = 0f
+            for (k in 0 until count) {
+                val v = channel[interior[k]]
+                values[k] = v
+                low = min(low, v)
+                high = max(high, v)
+            }
+            if (high - low < FLAT_SPREAD) return false
             values.sort()
-            val lo = values[(values.size * 15 / 100).coerceIn(0, values.size - 1)]
-            val hi = values[(values.size * 85 / 100).coerceIn(0, values.size - 1)]
-            return hi - lo
+            return values[count * 85 / 100] - values[count * 15 / 100] >= FLAT_SPREAD
         }
-        return max(spread(rs), max(spread(gs), spread(bs))) >= FLAT_SPREAD
+        return varies(red) || varies(green) || varies(blue)
     }
 }

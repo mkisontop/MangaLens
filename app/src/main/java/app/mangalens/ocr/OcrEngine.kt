@@ -10,11 +10,14 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 
 /**
  * On-device OCR built on ML Kit's CJK recognizers.
@@ -45,18 +48,23 @@ open class OcrEngine internal constructor(private val client: (SourceLang) -> Te
     private var winStreak = 0
 
     open suspend fun recognize(bitmap: Bitmap, setting: SourceLang): Result {
+        val image = InputImage.fromBitmap(bitmap, 0)
         if (setting != SourceLang.AUTO) {
-            return Result(run(recognizerFor(setting), bitmap), setting)
+            return Result(toLines(read(image, setting)), setting)
         }
-        pinned?.let { lang ->
-            val lines = run(recognizerFor(lang), bitmap)
+        val prior = pinned?.let { lang ->
+            val text = read(image, lang)
+            val lines = toLines(text)
             val strength = lines.sumOf { Script.cjkCount(it.text) }
             if (strength >= 6) return Result(lines, lang)
             pinned = null
             lastWinner = null
             winStreak = 0
+            // A short read can still win on script score. Only a failed
+            // recognizer needs to retry this same image in the race.
+            text?.let { lang to it }
         }
-        return race(bitmap)
+        return race(image, prior)
     }
 
     /**
@@ -83,24 +91,28 @@ open class OcrEngine internal constructor(private val client: (SourceLang) -> Te
      * are kept on a page.
      */
     open suspend fun recognizeRegion(bitmap: Bitmap, lang: SourceLang?): List<OcrLine> {
+        // The caller recycles its crop in finally. Cancelling Task.await()
+        // would release the bitmap while a native recognizer still reads it.
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
         val known = lang ?: pinned
-        if (known != null && known != SourceLang.AUTO) return run(recognizerFor(known), bitmap)
-        return coroutineScope {
-            val image = InputImage.fromBitmap(bitmap, 0)
-            val ko = async { runCatching { korean.process(image).await() }.getOrNull() }
-            val ja = async { runCatching { japanese.process(image).await() }.getOrNull() }
-            val zh = async { runCatching { chinese.process(image).await() }.getOrNull() }
-            val results = listOf(ko.await(), ja.await(), zh.await())
-            val scored = results.map { t ->
-                val text = t?.text ?: ""
-                maxOf(Script.hangulCount(text) * 3, Script.kanaCount(text) * 3 + Script.hanCount(text), Script.hanCount(text) * 2)
-            }
-            val best = scored.indices.maxBy { scored[it] }
-            if (scored[best] >= 2) {
-                toLines(results[best])
-            } else {
-                toLines(results.maxByOrNull { it?.text?.count { c -> c.isLetter() } ?: 0 })
-            }
+        val image = InputImage.fromBitmap(bitmap, 0)
+        if (known != null && known != SourceLang.AUTO) {
+            val text = withContext(NonCancellable) { read(image, known) }
+            caller.ensureActive()
+            return toLines(text)
+        }
+        val results = withContext(NonCancellable) { readScripts(image) }
+        caller.ensureActive()
+        val scored = results.map { t ->
+            val text = t?.text ?: ""
+            maxOf(Script.hangulCount(text) * 3, Script.kanaCount(text) * 3 + Script.hanCount(text), Script.hanCount(text) * 2)
+        }
+        val best = scored.indices.maxBy { scored[it] }
+        return if (scored[best] >= 2) {
+            toLines(results[best])
+        } else {
+            toLines(results.maxByOrNull { it?.text?.count { c -> c.isLetter() } ?: 0 })
         }
     }
 
@@ -110,14 +122,16 @@ open class OcrEngine internal constructor(private val client: (SourceLang) -> Te
         else -> chinese
     }
 
-    private suspend fun race(bitmap: Bitmap): Result = coroutineScope {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val ko = async { runCatching { korean.process(image).await() }.getOrNull() }
-        val ja = async { runCatching { japanese.process(image).await() }.getOrNull() }
-        val zh = async { runCatching { chinese.process(image).await() }.getOrNull() }
-        val koText = ko.await()
-        val jaText = ja.await()
-        val zhText = zh.await()
+    /** Keep the original script order for deterministic tie-breaking. */
+    private suspend fun readScripts(image: InputImage, prior: Pair<SourceLang, Text>? = null): List<Text?> =
+        coroutineScope {
+            listOf(SourceLang.KO, SourceLang.JA, SourceLang.ZH).map { lang ->
+                async { if (prior?.first == lang) prior.second else read(image, lang) }
+            }.awaitAll()
+        }
+
+    private suspend fun race(image: InputImage, prior: Pair<SourceLang, Text>?): Result {
+        val (koText, jaText, zhText) = readScripts(image, prior)
 
         val koScore = koText?.text?.let { Script.hangulCount(it) * 3 } ?: 0
         val jaScore = jaText?.text?.let { Script.kanaCount(it) * 3 + Script.hanCount(it) } ?: 0
@@ -141,7 +155,7 @@ open class OcrEngine internal constructor(private val client: (SourceLang) -> Te
             // well be the CJK original again.
             val fallback = listOf(koText, jaText, zhText)
                 .maxByOrNull { it?.text?.count { c -> c.isLetter() } ?: 0 }
-            return@coroutineScope Result(toLines(fallback), SourceLang.KO)
+            return Result(toLines(fallback), SourceLang.KO)
         }
         if (best.first == lastWinner) winStreak++ else {
             lastWinner = best.first
@@ -154,18 +168,18 @@ open class OcrEngine internal constructor(private val client: (SourceLang) -> Te
             SourceLang.JA -> jaText
             else -> zhText
         }
-        Result(toLines(winnerText), best.first)
+        return Result(toLines(winnerText), best.first)
     }
 
-    private suspend fun run(recognizer: TextRecognizer, bitmap: Bitmap): List<OcrLine> {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val text = runCatching { recognizer.process(image).await() }.getOrNull()
+    private suspend fun read(image: InputImage, lang: SourceLang): Text? {
+        currentCoroutineContext().ensureActive()
+        val text = runCatching { recognizerFor(lang).process(image).await() }.getOrNull()
         // runCatching also swallows the cancellation a cancelled caller's
         // await throws. Read as a page with no text, it would drop the pin
         // (recognize) every time a scroll cancels a pass mid-read; only a
         // recognizer that itself failed reads as empty.
         currentCoroutineContext().ensureActive()
-        return toLines(text)
+        return text
     }
 
     private fun toLines(text: Text?): List<OcrLine> {

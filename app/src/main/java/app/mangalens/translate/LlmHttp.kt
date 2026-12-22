@@ -273,25 +273,29 @@ internal object LlmHttp {
             keyHeader(builder, "Authorization", "Bearer " + cleanKey(settings.apiKey))
         }
         val call = client.newCall(builder.build())
-        await(call).use { resp ->
-            if (!resp.isSuccessful) {
-                val text = resp.body?.string() ?: ""
-                throw RuntimeException(providerLabel(settings) + " HTTP " + resp.code + ": " + text.take(200))
+        return await(call).use { resp ->
+            // The server can stall before the first event, while we inspect
+            // the content type, or while returning an ordinary JSON body.
+            abortOnCancel(call) {
+                if (!resp.isSuccessful) {
+                    val text = resp.body?.string() ?: ""
+                    throw RuntimeException(providerLabel(settings) + " HTTP " + resp.code + ": " + text.take(200))
+                }
+                val source = resp.body?.source() ?: return@abortOnCancel ""
+                // A server that streams says so; one that ignored the request
+                // for a stream answers with a plain document, which is handled
+                // as such rather than parsed as events.
+                val type = resp.header("Content-Type") ?: ""
+                val looksLikeEvents = type.contains("text/event-stream", ignoreCase = true) ||
+                    source.peekStartsWith("event:") || source.peekStartsWith("data:")
+                if (streaming && looksLikeEvents) {
+                    return@abortOnCancel readEvents(source, anthropic, onDelta!!)
+                }
+                val text = source.readUtf8()
+                val out = if (anthropic) anthropicText(text) else openAiText(text)
+                if (streaming) onDelta!!(out)
+                out
             }
-            val source = resp.body?.source() ?: return ""
-            // A server that streams says so; one that ignored the request
-            // for a stream answers with a plain document, which is handled
-            // as such rather than parsed as events.
-            val type = resp.header("Content-Type") ?: ""
-            val looksLikeEvents = type.contains("text/event-stream", ignoreCase = true) ||
-                source.peekStartsWith("event:") || source.peekStartsWith("data:")
-            if (streaming && looksLikeEvents) {
-                return readEvents(call, source, anthropic, onDelta!!)
-            }
-            val text = source.readUtf8()
-            val out = if (anthropic) anthropicText(text) else openAiText(text)
-            if (streaming) onDelta!!(out)
-            return out
         }
     }
 
@@ -504,35 +508,35 @@ internal object LlmHttp {
      * ([abortOnCancel]), which fails the read and ends the stream.
      */
     private suspend fun readEvents(
-        call: Call,
         source: BufferedSource,
         anthropic: Boolean,
         onDelta: suspend (String) -> Unit,
-    ): String = abortOnCancel(call) {
+    ): String {
         val full = StringBuilder()
         val data = StringBuilder()
-        suspend fun dispatch() {
-            if (data.isEmpty()) return
+        suspend fun dispatch(): Boolean {
+            if (data.isEmpty()) return false
             val payload = data.toString()
             data.setLength(0)
-            if (payload == "[DONE]") return
-            val o = runCatching { JSONObject(payload) }.getOrNull() ?: return
+            if (payload == "[DONE]") return true
+            val o = runCatching { JSONObject(payload) }.getOrNull() ?: return false
             val text = if (anthropic) anthropicDelta(o) else openAiDelta(o)
             if (text.isNotEmpty()) {
                 full.append(text)
                 onDelta(text)
             }
+            return false
         }
         while (true) {
             val line = source.readUtf8Line() ?: break
             when {
-                line.isEmpty() -> dispatch()
+                line.isEmpty() -> if (dispatch()) break
                 line.startsWith("data:") -> data.append(line.substring(5).trim())
                 // event: and comment lines carry nothing the payload does not.
             }
         }
         dispatch()
-        full.toString()
+        return full.toString()
     }
 
     private fun anthropicDelta(o: JSONObject): String = when (o.optString("type")) {
