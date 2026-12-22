@@ -67,6 +67,12 @@ class FrameGate(private val intervalMs: Long) {
         scheduled = false
     }
 
+    /** A replacement reader has no frame from the old orientation to rate-limit. */
+    fun reset() {
+        lastProcessedAt = Long.MIN_VALUE / 2
+        scheduled = false
+    }
+
     /** Milliseconds from [now] until the interval since the last frame looked at is up; at least 1. */
     fun delayFor(now: Long): Long = (lastProcessedAt + intervalMs - now).coerceAtLeast(1)
 }

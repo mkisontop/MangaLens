@@ -75,7 +75,7 @@ class BalloonShape private constructor(
                 for (y in 0 until h) {
                     for (x in 0 until w) {
                         val i = y * w + x
-                        if (mask[i] && dist[i] > r) {
+                        if (dist[i] > r) {
                             cx += x + 0.5
                             cy += y + 0.5
                             n++
@@ -140,26 +140,21 @@ class BalloonShape private constructor(
 
         /** 4-neighbour distance from each mask cell to the nearest cell outside it. */
         private fun distance(mask: BooleanArray, w: Int, h: Int): IntArray {
-            val inf = w + h
             val d = IntArray(w * h)
+            // Outside cells are already zero. The first pass sees the top
+            // and left boundaries, the return pass sees bottom and right.
             for (y in 0 until h) {
                 for (x in 0 until w) {
                     val i = y * w + x
                     if (!mask[i]) continue
-                    var best = min(x + 1, min(y + 1, min(w - x, h - y)))
-                    if (x > 0) best = min(best, d[i - 1] + 1)
-                    if (y > 0) best = min(best, d[i - w] + 1)
-                    d[i] = min(best, inf)
+                    d[i] = if (x == 0 || y == 0) 1 else 1 + min(d[i - 1], d[i - w])
                 }
             }
             for (y in h - 1 downTo 0) {
                 for (x in w - 1 downTo 0) {
                     val i = y * w + x
-                    if (!mask[i]) continue
-                    var best = d[i]
-                    if (x < w - 1) best = min(best, d[i + 1] + 1)
-                    if (y < h - 1) best = min(best, d[i + w] + 1)
-                    d[i] = best
+                    if (d[i] <= 1) continue
+                    d[i] = if (x == w - 1 || y == h - 1) 1 else min(d[i], 1 + min(d[i + 1], d[i + w]))
                 }
             }
             return d

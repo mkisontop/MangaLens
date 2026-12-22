@@ -691,7 +691,7 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
     PopSlider(
         "Reaction time",
         settings.stabilityMs.toFloat(),
-        200f..900f,
+        120f..900f,
         { "${it.toInt()} ms" },
         { sink.setStabilityMs(it.toInt()) },
         startLabel = "Snappy",
@@ -783,7 +783,7 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
     GroupTitle("Troubleshooting")
     PopToggleRow(
         "Diagnostics",
-        "Outlines what I find on the page and shows a status line, to see why a balloon was missed.",
+        "See the first draw time and the outlines I found. After 20 automatic pages with text, p95 shows how fast 19 of the last 20 appeared.",
         settings.diagnostics,
         sink::setDiagnostics,
     )

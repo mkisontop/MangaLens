@@ -41,6 +41,33 @@ object TypeSet {
     private const val OVERFLOW_PENALTY = 1_000_000f
 
     /**
+     * Cache the widths the search actually requests. Many sizes fail on one
+     * wide word or the minimum line count, before a fit is even attempted.
+     * Measure whole joined lines so kerning and shaping stay exact.
+     */
+    private class Widths(private val words: List<String>, private val measure: (String) -> Float) {
+        private val joined = words.joinToString(" ")
+        private val starts = IntArray(words.size)
+        private val widths = FloatArray(words.size * words.size) { Float.NaN }
+
+        init {
+            for (i in 1 until words.size) starts[i] = starts[i - 1] + words[i - 1].length + 1
+        }
+
+        fun clear() = widths.fill(Float.NaN)
+
+        fun line(a: Int, b: Int): String =
+            if (a == b) words[a] else joined.substring(starts[a], starts[b] + words[b].length)
+
+        operator fun get(a: Int, b: Int): Float {
+            val index = a * words.size + b
+            val cached = widths[index]
+            if (!cached.isNaN()) return cached
+            return measure(line(a, b)).also { widths[index] = it }
+        }
+    }
+
+    /**
      * Breaks [text] into lines no wider than [maxWidth] under [measure],
      * never splitting a word. Deterministic: equal inputs give equal breaks.
      * The only lines that may exceed [maxWidth] are single words that alone
@@ -53,20 +80,10 @@ object TypeSet {
 
         val greedy = greedyBreak(words, measure, maxWidth)
         val k = greedy.size
-        if (k <= 1 || words.size > DP_WORD_LIMIT) return greedy
+        if (k <= 1 || k == words.size || words.size > DP_WORD_LIMIT) return greedy
 
         val m = words.size
-        // Lines are measured as the joined string, not as summed word
-        // widths — kerning and space width belong to the paint, not to us.
-        val width = Array(m) { FloatArray(m) }
-        for (a in 0 until m) {
-            val sb = StringBuilder(words[a])
-            width[a][a] = measure(words[a])
-            for (b in a + 1 until m) {
-                sb.append(' ').append(words[b])
-                width[a][b] = measure(sb.toString())
-            }
-        }
+        val width = Widths(words, measure)
 
         // The chord of an ellipse sampled at each line's height: full width
         // in the middle rows, tapering toward the first and last.
@@ -80,11 +97,12 @@ object TypeSet {
         val cut = Array(k + 1) { IntArray(m + 1) }
         best[0][0] = 0f
         for (j in 1..k) {
-            for (i in j..m - (k - j)) {
+            // Only a final line ending at the last word can win.
+            for (i in (if (j == k) m else j)..m - (k - j)) {
                 for (a in j - 1 until i) {
                     val before = best[j - 1][a]
                     if (before >= INFEASIBLE) continue
-                    val w = width[a][i - 1]
+                    val w = width[a, i - 1]
                     if (w > maxWidth && i - 1 > a) continue
                     val miss = (w - target[j - 1]) / maxWidth
                     var cost = before + miss * miss
@@ -304,44 +322,46 @@ object TypeSet {
     class Fit(val lines: List<String>, val cost: Float)
 
     /**
-     * The words of one text under one paint, with every line width the
-     * shape-fitting search could ask for measured once. [fit] is then pure
-     * arithmetic, cheap enough to try dozens of line profiles per balloon.
+     * The words of one text. Keep the paint fixed while searching line
+     * profiles, then call [resetSize] when trying a different font size.
      */
     class Shaper(text: String, measure: (String) -> Float) {
         val words: List<String> = text.trim().split(WS).filter { it.isNotEmpty() }
 
-        /** width[a][b]: the joined width of words a..b, measured as one string. */
-        private val width: Array<FloatArray>? = if (words.size in 1..DP_WORD_LIMIT) {
-            val m = words.size
-            Array(m) { a ->
-                val row = FloatArray(m)
-                val sb = StringBuilder(words[a])
-                row[a] = measure(words[a])
-                for (b in a + 1 until m) {
-                    sb.append(' ').append(words[b])
-                    row[b] = measure(sb.toString())
-                }
-                row
-            }
+        private val width = if (words.size in 1..DP_WORD_LIMIT) {
+            Widths(words, measure)
         } else {
             null
         }
 
-        /** False past [DP_WORD_LIMIT] words, where [fit] and [greedyLines] give no answer worth using. */
+        // Scratch space for all candidate positions and sizes of this text.
+        private val best = FloatArray(if (width == null) 0 else words.size + 1)
+        private val cut = IntArray(best.size * best.size)
+        private var widest = Float.NaN
         val shapeable: Boolean get() = width != null
 
-        /** The widest single word; no line can be narrower than this. */
-        val widestWord: Float = width?.let { w -> w.indices.maxOf { w[it][it] } } ?: 0f
+        internal fun resetSize() {
+            width?.clear()
+            widest = Float.NaN
+        }
 
-        /** How many lines a greedy break needs under [maxWidth] — the fewest possible. */
-        fun greedyLines(maxWidth: Float): Int {
+        /** Defer single-word measurements until the block can fit vertically. */
+        val widestWord: Float
+            get() {
+                val w = width ?: return 0f
+                if (widest.isNaN()) widest = words.indices.maxOf { w[it, it] }
+                return widest
+            }
+
+        /** Stop once the line count exceeds the room the caller has. */
+        fun greedyLines(maxWidth: Float, maxLines: Int = words.size): Int {
             val w = width ?: return words.size
             var lines = 1
             var start = 0
             for (i in 1 until words.size) {
-                if (w[start][i] > maxWidth) {
+                if (w[start, i] > maxWidth) {
                     lines++
+                    if (lines > maxLines) break
                     start = i
                 }
             }
@@ -356,41 +376,47 @@ object TypeSet {
          * word is wider than its cap; the caller answers that with a smaller
          * type or a different band of the balloon.
          */
-        fun fit(caps: FloatArray): Fit? {
+        fun fit(caps: FloatArray): Fit? = fit(caps, 0f, Float.MAX_VALUE)
+
+        /** Avoid building strings for placements that cannot beat the current winner. */
+        internal fun fit(caps: FloatArray, penalty: Float, bestScore: Float): Fit? {
             val w = width ?: return null
             val m = words.size
             val k = caps.size
             if (k < 1 || k > m) return null
-            val best = Array(k + 1) { FloatArray(m + 1) { INFEASIBLE } }
-            val cut = Array(k + 1) { IntArray(m + 1) }
-            best[0][0] = 0f
+            best.fill(INFEASIBLE)
+            best[0] = 0f
             for (j in 1..k) {
                 val cap = caps[j - 1]
                 if (cap <= 0f) return null
-                for (i in j..m - (k - j)) {
+                // Every predecessor a is strictly below i. Descending i keeps
+                // the previous row intact until its last use.
+                for (i in m - (k - j) downTo (if (j == k) m else j)) {
+                    var cheapest = INFEASIBLE
                     for (a in j - 1 until i) {
-                        val before = best[j - 1][a]
+                        val before = best[a]
                         if (before >= INFEASIBLE) continue
-                        val lw = w[a][i - 1]
+                        val lw = w[a, i - 1]
                         if (lw > cap) continue
                         val slack = (cap - lw) / cap
                         val cost = before + slack * slack
-                        if (cost < best[j][i]) {
-                            best[j][i] = cost
-                            cut[j][i] = a
+                        if (cost < cheapest) {
+                            cheapest = cost
+                            cut[j * best.size + i] = a
                         }
                     }
+                    best[i] = cheapest
                 }
             }
-            if (best[k][m] >= INFEASIBLE) return null
+            if (best[m] >= INFEASIBLE || best[m] + penalty >= bestScore) return null
             val lines = MutableList(k) { "" }
             var end = m
             for (j in k downTo 1) {
-                val start = cut[j][end]
-                lines[j - 1] = words.subList(start, end).joinToString(" ")
+                val start = cut[j * best.size + end]
+                lines[j - 1] = w.line(start, end - 1)
                 end = start
             }
-            return Fit(lines, best[k][m])
+            return Fit(lines, best[m])
         }
     }
 

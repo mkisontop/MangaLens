@@ -21,6 +21,7 @@ import app.mangalens.R
 import app.mangalens.ocr.Balloon
 import app.mangalens.ocr.BubbleKind
 import java.util.IdentityHashMap
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -213,7 +214,8 @@ class BubbleOverlayView(context: Context) : View(context) {
         val bgColor: Int,
         val textColor: Int,
         val outlineColor: Int?,
-        val balloon: Balloon?,
+        val balloonBox: Rect?,
+        val mask: Mask?,
         val inpainted: Boolean,
         val patched: Boolean,
         val busy: Boolean,
@@ -229,11 +231,20 @@ class BubbleOverlayView(context: Context) : View(context) {
         val lane: RectF? = null,
     )
 
-    /** Identity of a balloon's mask and fill: a stamp is derived from exactly these objects. */
-    private class StampKey(val mask: BooleanArray, val fill: Bitmap?) {
-        override fun equals(other: Any?) = other is StampKey && other.mask === mask && other.fill === fill
-        override fun hashCode() = System.identityHashCode(mask) * 31 + System.identityHashCode(fill)
+    /**
+     * A data-class key containing Balloon hashes every mask cell on every
+     * lookup. Compare the cells once per update instead. Keep a snapshot
+     * so in-place edits invalidate both the shape and the eroded stamp.
+     */
+    private class Mask(b: Balloon) {
+        private val w = b.maskW
+        private val h = b.maskH
+        private val cells = b.mask.copyOf()
+
+        fun matches(b: Balloon) = w == b.maskW && h == b.maskH && cells.contentEquals(b.mask)
     }
+
+    private data class StampKey(val mask: Mask, val fill: Bitmap?, val generation: Int? = fill?.generationId)
 
     /** One piece of text at one spot; a new one — or new words at the old spot — fades in. */
     private data class Shown(val box: Rect, val translated: String)
@@ -241,6 +252,7 @@ class BubbleOverlayView(context: Context) : View(context) {
     private var placed: List<Placed> = emptyList()
 
     private var letterings = HashMap<Key, Lettering?>()
+    private var masks = IdentityHashMap<BooleanArray, Mask>()
     private var stamps = HashMap<StampKey, Bitmap?>()
     private var busyPatches = IdentityHashMap<Bitmap, Boolean>()
     private var shownSince = HashMap<Shown, Long>()
@@ -467,6 +479,9 @@ class BubbleOverlayView(context: Context) : View(context) {
     /** Draws the cleanings alone, veiled or not: what erasure leaves of the page, for the page harness to measure. */
     internal var cleaningsOnly = false
 
+    /** Main thread. Fired once after the first nonzero-alpha text is drawn to the Canvas. */
+    internal var onNextBubbleDrawn: (() -> Unit)? = null
+
     /** Grounds painted so far ([groundOf]), for tests to see what streaming costs. */
     internal var groundsPainted = 0
 
@@ -667,6 +682,7 @@ class BubbleOverlayView(context: Context) : View(context) {
         }
         val now = if (animates()) clock().coerceAtLeast(1L) else 0L
         val nextLetterings = HashMap<Key, Lettering?>(bubbles.size * 2)
+        val nextMasks = IdentityHashMap<BooleanArray, Mask>(bubbles.size)
         val nextStamps = HashMap<StampKey, Bitmap?>()
         val nextBusy = IdentityHashMap<Bitmap, Boolean>()
         val nextShown = HashMap<Shown, Long>(bubbles.size * 2)
@@ -677,10 +693,26 @@ class BubbleOverlayView(context: Context) : View(context) {
         // Notes go last: a note may sit anywhere around its sound, so it is
         // the one to step around everything else.
         val (notes, lettered) = bubbles.partition { it.style == LetterStyle.SFX_NOTE }
-        for (b in lettered) {
+        // Reserve fixed balloons before any movable caption, in either
+        // streaming order. Paint in the original order as before.
+        val fixed = arrayOfNulls<Bitmap>(lettered.size)
+        for (i in lettered.indices) {
+            val b = lettered[i]
+            val balloon = b.balloon ?: continue
+            if (b.translated.isBlank()) continue
+            val mask = nextMasks[balloon.mask] ?: masks[balloon.mask]?.takeIf { it.matches(balloon) } ?: Mask(balloon)
+            nextMasks[balloon.mask] = mask
+            val key = StampKey(mask, b.fill)
+            fixed[i] = stampFor(balloon, key, nextStamps) ?: continue
+            occupied.add(RectF(balloon.box))
+        }
+        var reserved = 0
+        for (i in lettered.indices) {
+            val b = lettered[i]
             if (b.translated.isBlank()) continue
             val balloon = b.balloon
-            val stamp = balloon?.let { stampFor(it, b.fill, nextStamps) }
+            val stamp = fixed[i]
+            val reservation = if (stamp != null) occupied[reserved++] else null
             val patch = if (stamp == null) b.patch else null
             val busy = patch != null && busyFor(patch, b.bgColor, nextBusy)
             val key = Key(
@@ -693,7 +725,8 @@ class BubbleOverlayView(context: Context) : View(context) {
                 bgColor = b.bgColor,
                 textColor = b.textColor,
                 outlineColor = b.outlineColor,
-                balloon = if (stamp != null) balloon else null,
+                balloonBox = if (stamp != null) Rect(balloon!!.box) else null,
+                mask = if (stamp != null) nextMasks[balloon!!.mask] else null,
                 inpainted = stamp != null && b.fill != null,
                 patched = patch != null,
                 busy = busy,
@@ -701,7 +734,10 @@ class BubbleOverlayView(context: Context) : View(context) {
             )
             var l = if (letterings.containsKey(key)) letterings[key] else letter(b, stamp != null, patch != null, busy)
             nextLetterings[key] = l
-            if (l == null) continue
+            if (l == null) {
+                reservation?.setEmpty()
+                continue
+            }
             // Free lettering set over its original runs on past it; where
             // that runs into a neighbour's lines it is set again in a lane of
             // its own, a column beside a column, a line above a line.
@@ -744,7 +780,7 @@ class BubbleOverlayView(context: Context) : View(context) {
             out.add(Placed(b, l, dy, bounds, stamp, stampDst, patch, patchDst, since))
             // A cleaned balloon claims all of itself; free lettering only its text,
             // since a patch is background anyone may letter over.
-            occupied.add(if (stamp != null) bounds else claim)
+            if (reservation != null) reservation.set(bounds) else occupied.add(claim)
             claims[b] = claim
         }
         // A noted sound effect stays part of the art: nothing under it is cleaned.
@@ -766,6 +802,7 @@ class BubbleOverlayView(context: Context) : View(context) {
             occupied.add(RectF(l.inkRect))
         }
         letterings = nextLetterings
+        masks = nextMasks
         stamps = nextStamps
         busyPatches = nextBusy
         shownSince = nextShown
@@ -794,10 +831,9 @@ class BubbleOverlayView(context: Context) : View(context) {
     private fun screenWidth() = (if (width > 0) width else resources.displayMetrics.widthPixels).toFloat()
     private fun screenHeight() = (if (height > 0) height else resources.displayMetrics.heightPixels).toFloat()
 
-    private fun stampFor(balloon: Balloon, fill: Bitmap?, next: HashMap<StampKey, Bitmap?>): Bitmap? {
-        val key = StampKey(balloon.mask, fill)
+    private fun stampFor(balloon: Balloon, key: StampKey, next: HashMap<StampKey, Bitmap?>): Bitmap? {
         if (next.containsKey(key)) return next[key]
-        val stamp = if (stamps.containsKey(key)) stamps[key] else erodedStamp(balloon, fill)
+        val stamp = if (stamps.containsKey(key)) stamps[key] else erodedStamp(balloon, key.fill)
         next[key] = stamp
         return stamp
     }
@@ -870,6 +906,7 @@ class BubbleOverlayView(context: Context) : View(context) {
     }
 
     fun clear() {
+        onNextBubbleDrawn = null
         source = emptyList()
         placed = emptyList()
         backdrop = null
@@ -879,6 +916,7 @@ class BubbleOverlayView(context: Context) : View(context) {
         cleaningGrounds = emptyArray()
         cardGrounds = emptyArray()
         letterings.clear()
+        masks.clear()
         stamps.clear()
         busyPatches.clear()
         shownSince.clear()
@@ -1024,17 +1062,19 @@ class BubbleOverlayView(context: Context) : View(context) {
         if (w < 3 || h < 3 || mask.size < w * h) return null
         // An inpainted fill carries the balloon's own colours cell for
         // cell; a flat one is white and tinted at draw time.
-        val colors = fill?.takeIf { it.width == w && it.height == h }?.let { f ->
-            IntArray(w * h).also { f.getPixels(it, 0, w, 0, 0, w, h) }
-        }
         val px = IntArray(w * h)
+        val colors = fill?.takeIf { it.width == w && it.height == h }
+        // Read straight into the stamp buffer, leaving the border transparent.
+        colors?.getPixels(px, w + 1, w, 1, 1, w - 2, h - 2)
         var any = false
         for (y in 1 until h - 1) {
             var i = y * w + 1
             for (x in 1 until w - 1) {
                 if (mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w]) {
-                    px[i] = if (colors != null) colors[i] or (0xFF shl 24) else Color.WHITE
+                    px[i] = if (colors != null) px[i] or (0xFF shl 24) else Color.WHITE
                     any = true
+                } else if (colors != null) {
+                    px[i] = Color.TRANSPARENT
                 }
                 i++
             }
@@ -1063,12 +1103,21 @@ class BubbleOverlayView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
 
-    private fun blockOf(lines: List<String>, tp: TextPaint, spacing: Float): StaticLayout {
-        val block = lines.joinToString("\n")
+    private fun widestLine(lines: List<String>, tp: TextPaint): Float {
         var widest = 0f
         for (line in lines) widest = max(widest, tp.measureText(line))
+        return widest
+    }
+
+    private fun blockOf(
+        lines: List<String>,
+        tp: TextPaint,
+        spacing: Float,
+        width: Float = widestLine(lines, tp) + 2f,
+    ): StaticLayout {
+        val block = lines.joinToString("\n")
         return StaticLayout.Builder
-            .obtain(block, 0, block.length, tp, (widest + 2f).toInt().coerceAtLeast(16))
+            .obtain(block, 0, block.length, tp, width.toInt().coerceAtLeast(16))
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
             .setLineSpacing(0f, spacing)
             .setIncludePad(false)
@@ -1175,6 +1224,8 @@ class BubbleOverlayView(context: Context) : View(context) {
             // words and names hyphenated too.
             val hyphenFloor = max(MIN_TYPE_SIZE, startSize * HYPHEN_FLOOR)
             val hyphenWidth = shape.maxSpan * cellW * SHAPE_MARGIN * HYPHEN_SHARE
+            var shapedWords = text
+            var shaper = TypeSet.Shaper(text, measure)
             search@ for (pass in 0..2) {
                 var size = startSize
                 while (size >= (if (pass == 0) hyphenFloor else BALLOON_MIN_TYPE_SIZE)) {
@@ -1192,7 +1243,12 @@ class BubbleOverlayView(context: Context) : View(context) {
                     val fit = if (tried) {
                         null
                     } else {
-                        val shaper = TypeSet.Shaper(words, measure)
+                        if (words != shapedWords) {
+                            shapedWords = words
+                            shaper = TypeSet.Shaper(words, measure)
+                        } else {
+                            shaper.resetSize()
+                        }
                         val lineH = (tp.descent() - tp.ascent()) * spacing
                         fitShape(shaper, shape, lineH / cellH, cellW)?.let { it to lineH }
                     }
@@ -1229,10 +1285,9 @@ class BubbleOverlayView(context: Context) : View(context) {
                     tp.textSize = dp(size)
                     val words = TypeSet.hyphenate(text, measure, roomW)
                     val lines = TypeSet.breakLines(words, measure, roomW)
-                    var widest = 0f
-                    for (line in lines) widest = max(widest, tp.measureText(line))
-                    val candidate = blockOf(lines, tp, spacing)
-                    if (widest <= roomW && candidate.height <= roomH) {
+                    val widest = widestLine(lines, tp)
+                    val candidate = if (widest <= roomW) blockOf(lines, tp, spacing, widest + 2f) else null
+                    if (candidate != null && candidate.height <= roomH) {
                         layout = candidate
                         textX = box.left + (r[0] + r[2]) / 2f * cellW - candidate.width / 2f
                         textY = box.top + (r[1] + r[3]) / 2f * cellH - candidate.height / 2f
@@ -1253,14 +1308,19 @@ class BubbleOverlayView(context: Context) : View(context) {
                 val last = size <= BALLOON_MIN_TYPE_SIZE
                 val words = if (last) TypeSet.hyphenate(text, measure, maxTextW, eager = true) else text
                 val lines = TypeSet.breakLines(words, measure, maxTextW)
-                var widest = 0f
-                for (line in lines) widest = max(widest, tp.measureText(line))
-                val candidate = blockOf(lines, tp, spacing)
-                layout = candidate
-                if (widest <= maxTextW && candidate.height <= maxTextH) break
-                if (last) {
-                    spills = true
-                    break
+                val widest = widestLine(lines, tp)
+                if (widest <= maxTextW || last) {
+                    // A long number or other unhyphenatable run can extend
+                    // off screen even at the minimum size. Let Android wrap
+                    // that run at character boundaries inside the balloon.
+                    val width = if (widest > maxTextW) maxTextW else widest + 2f
+                    val candidate = blockOf(lines, tp, spacing, width)
+                    layout = candidate
+                    if (candidate.height <= maxTextH) break
+                    if (last) {
+                        spills = true
+                        break
+                    }
                 }
                 size = (size - 1.25f).coerceAtLeast(BALLOON_MIN_TYPE_SIZE)
             }
@@ -1310,8 +1370,12 @@ class BubbleOverlayView(context: Context) : View(context) {
         cellW: Float,
     ): Pair<List<String>, Float>? {
         val widest = shape.maxSpan * cellW * SHAPE_MARGIN
-        if (shaper.words.isEmpty() || shaper.widestWord > widest) return null
-        val minLines = shaper.greedyLines(widest)
+        if (!shaper.shapeable || lineRows > shape.rows) return null
+        // Round up for the early exit and use the exact product below.
+        val minLines = shaper.greedyLines(widest, ceil(shape.rows / lineRows).toInt())
+        if (minLines * lineRows > shape.rows) return null
+        val widestWord = shaper.widestWord
+        if (widestWord > widest) return null
         var best: TypeSet.Fit? = null
         var bestTop = 0f
         var bestScore = Float.MAX_VALUE
@@ -1319,36 +1383,31 @@ class BubbleOverlayView(context: Context) : View(context) {
             if (k > shaper.words.size) break
             val blockRows = k * lineRows
             if (blockRows > shape.rows) break
-            for (top in candidateTops(shape, blockRows)) {
-                val caps = FloatArray(k) { i ->
-                    shape.capOver(top + i * lineRows, top + (i + 1) * lineRows) * cellW * SHAPE_MARGIN
-                }
-                if (caps.any { it < shaper.widestWord }) continue
-                val fit = shaper.fit(caps) ?: continue
-                // Fill the shape, and sit on the body: a block pushed to
-                // one end of the balloon reads as misplaced even when its
-                // lines fill their rows.
+            val caps = FloatArray(k)
+            val room = shape.rows - blockRows
+            val center = (shape.centerY - blockRows / 2f).coerceIn(0f, room)
+            // Same order as the letterer's search: centred first, then a
+            // spread over the balloon. Preserve the first placement on ties.
+            position@ for (sample in -1..TOP_SAMPLES) {
+                val top = if (sample < 0) center else room * sample / TOP_SAMPLES
+                if (sample >= 0 && top == center) continue
                 val off = (top + blockRows / 2f - shape.centerY) / shape.rows
-                val score = fit.cost + CENTER_WEIGHT * k * off * off
-                if (score < bestScore) {
-                    bestScore = score
-                    best = fit
-                    bestTop = top
+                val penalty = CENTER_WEIGHT * k * off * off
+                // Fit costs are sums of squares, so the distance penalty
+                // alone can rule out a position before we measure its rows.
+                if (penalty >= bestScore) continue
+                for (i in caps.indices) {
+                    caps[i] = shape.capOver(top + i * lineRows, top + (i + 1) * lineRows) * cellW * SHAPE_MARGIN
+                    if (caps[i] < widestWord) continue@position
                 }
+                val fit = shaper.fit(caps, penalty, bestScore) ?: continue
+                bestScore = fit.cost + penalty
+                best = fit
+                bestTop = top
             }
         }
         val chosen = best ?: return null
         return chosen.lines to bestTop
-    }
-
-    /** Block start rows to try: centred on the body, plus a spread over the balloon. */
-    private fun candidateTops(shape: BalloonShape, blockRows: Float): List<Float> {
-        val room = shape.rows - blockRows
-        if (room < 0f) return emptyList()
-        val tops = ArrayList<Float>(TOP_SAMPLES + 1)
-        tops.add((shape.centerY - blockRows / 2f).coerceIn(0f, room))
-        for (i in 0..TOP_SAMPLES) tops.add(room * i / TOP_SAMPLES)
-        return tops
     }
 
     /**
@@ -1765,7 +1824,7 @@ class BubbleOverlayView(context: Context) : View(context) {
             val cap = bd.narrowest + (bd.widest - bd.narrowest) * i / WIDTH_STEPS
             val lines = if (shaper.shapeable) {
                 if (shaper.widestWord > cap) continue
-                val k = shaper.greedyLines(cap)
+                val k = shaper.greedyLines(cap, maxLines)
                 if (k > maxLines || k == lastK) continue
                 lastK = k
                 shaper.fit(FloatArray(k) { cap })?.lines ?: TypeSet.breakLines(text, measure, cap)
@@ -1838,7 +1897,7 @@ class BubbleOverlayView(context: Context) : View(context) {
         var hi = lo * shaper.words.size * 2f
         repeat(14) {
             val mid = (lo + hi) / 2f
-            if (shaper.greedyLines(mid) <= k) hi = mid else lo = mid
+            if (shaper.greedyLines(mid, k) <= k) hi = mid else lo = mid
         }
         val lines = shaper.greedyLines(hi)
         return shaper.fit(FloatArray(lines) { hi })?.lines
@@ -1938,20 +1997,27 @@ class BubbleOverlayView(context: Context) : View(context) {
      * nothing.
      */
     private fun nudgeClear(rect: RectF, occupied: List<RectF>, screenH: Float) {
-        for (attempt in 0 until 3) {
-            val hit = occupied.firstOrNull { other ->
-                RectF.intersects(other, rect) && overlapShare(other, rect) > 0.35f
-            } ?: return
-            val below = hit.bottom + dp(4f)
-            val above = hit.top - rect.height() - dp(4f)
-            val top = when {
-                rect.centerY() >= hit.centerY() && below + rect.height() <= screenH - dp(2f) -> below
-                above >= dp(2f) -> above
-                below + rect.height() <= screenH - dp(2f) -> below
-                else -> return
-            }
-            rect.offsetTo(rect.left, top)
+        fun collision() = occupied.firstOrNull { other ->
+            RectF.intersects(other, rect) && overlapShare(other, rect) > 0.35f
         }
+        val first = collision() ?: return
+        val start = rect.top
+        val preferBelow = rect.centerY() >= first.centerY()
+        val gap = dp(4f)
+        val margin = dp(2f)
+        // Walk in one direction at a time. Reconsidering the direction
+        // after every hit can bounce forever between two occupied rows.
+        for (pass in 0..1) {
+            val below = if (pass == 0) preferBelow else !preferBelow
+            var hit = first
+            while (true) {
+                val top = if (below) hit.bottom + gap else hit.top - rect.height() - gap
+                if (top < margin || top + rect.height() > screenH - margin) break
+                rect.offsetTo(rect.left, top)
+                hit = collision() ?: return
+            }
+        }
+        rect.offsetTo(rect.left, start)
     }
 
     /**
@@ -2170,6 +2236,8 @@ class BubbleOverlayView(context: Context) : View(context) {
     private fun drawLettering(canvas: Canvas, list: List<Placed>, cards: Array<Ground?>? = null, veil: Float = 0f) {
         val now = if (list.any { it.since != 0L }) clock() else 0L
         var fading = false
+        val clip = onNextBubbleDrawn?.let { RectF(canvas.clipBounds) }
+        var drewText = false
         for (i in 0 until list.size) {
             val p = list[i]
             val l = p.lettering
@@ -2183,6 +2251,12 @@ class BubbleOverlayView(context: Context) : View(context) {
                 }
             }
             if (alpha > 0) {
+                if (clip != null && !drewText) {
+                    val ink = RectF(l.inkRect).apply { offset(0f, p.dy) }
+                    drewText = ink.intersect(clip) && keepClear.none {
+                        it.left <= ink.left && it.top <= ink.top && it.right >= ink.right && it.bottom >= ink.bottom
+                    }
+                }
                 if (veil > 0f) {
                     val under = p.source.bgColor
                     drawText(canvas, l, p.dy, alpha, lessPage(l.ink, under, veil), if (l.edge != 0) lessPage(l.edge, under, veil) else 0)
@@ -2192,6 +2266,10 @@ class BubbleOverlayView(context: Context) : View(context) {
             }
         }
         if (fading) postInvalidateOnAnimation()
+        if (drewText) onNextBubbleDrawn?.let { callback ->
+            onNextBubbleDrawn = null
+            callback()
+        }
     }
 
     /** A card's rounded ground and its hairline, if the lettering has a card. */

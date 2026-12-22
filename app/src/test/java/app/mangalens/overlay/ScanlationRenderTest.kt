@@ -10,6 +10,8 @@ import app.mangalens.ocr.Balloon
 import java.io.ByteArrayOutputStream
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -128,6 +130,133 @@ class ScanlationRenderTest {
             File(outputDir, name).writeBytes(bos.toByteArray())
         }
         println("wrote ${File(outputDir, name).absolutePath}")
+    }
+
+    /** Observe the actual mask objects drawn, without a timing threshold. */
+    private class StampCanvas : Canvas(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)) {
+        val stamps = ArrayList<Bitmap>()
+        override fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: RectF, paint: Paint?) {
+            stamps.add(bitmap)
+        }
+    }
+
+    @Test
+    fun `inpainted stamps preserve the source and keep borders and holes transparent`() {
+        val mask = BooleanArray(7 * 7) { true }.apply { this[24] = false }
+        val balloon = Balloon(box, 7, 7, mask, false)
+        val colors = IntArray(49) { Color.rgb(80, it, 180) }
+        val fill = Bitmap.createBitmap(colors, 7, 7, Bitmap.Config.ARGB_8888)
+        val v = view()
+        val canvas = StampCanvas()
+        v.setBubbles(listOf(bubble("HI").copy(balloon = balloon, fill = fill)))
+        v.draw(canvas)
+        val stamp = canvas.stamps.single()
+        for (y in 0 until 7) for (x in 0 until 7) {
+            val i = y * 7 + x
+            val survives = x in 1..5 && y in 1..5 && i !in listOf(17, 23, 24, 25, 31)
+            assertEquals(if (survives) colors[i] else Color.TRANSPARENT, stamp.getPixel(x, y))
+            assertEquals(colors[i], fill.getPixel(x, y))
+        }
+    }
+
+    @Test
+    fun `first draw signal waits for visible text, fires once and is cancelled by clear`() {
+        var now = 1_000L
+        val v = view().apply {
+            animates = { true }
+            clock = { now }
+        }
+        val canvas = Canvas(page())
+        var draws = 0
+        v.onNextBubbleDrawn = { draws++ }
+        v.setBubbles(listOf(bubble("  ")))
+        v.draw(canvas)
+        v.setBubbles(listOf(bubble("FIRST")))
+        v.draw(canvas)
+        assertEquals("zero-alpha fade", 0, draws)
+        now += 60L
+        v.cleaningsOnly = true
+        v.draw(canvas)
+        v.cleaningsOnly = false
+        canvas.save()
+        canvas.clipRect(0, 0, 30, 30)
+        v.draw(canvas)
+        canvas.restore()
+        assertEquals("cleaning or clipped text", 0, draws)
+        v.draw(canvas)
+        v.draw(canvas)
+        assertEquals(1, draws)
+        v.onNextBubbleDrawn = { draws++ }
+        v.clear()
+        v.setBubbles(listOf(bubble("SECOND")))
+        now += 120L
+        v.draw(canvas)
+        assertEquals(1, draws)
+    }
+
+    @Test
+    fun `twenty cumulative stream updates build twenty stamps for 210 draws`() {
+        val v = view()
+        val canvas = StampCanvas()
+        val bubbles = List(20) { i ->
+            val x = i % 4 * 180
+            val y = i / 4 * 180
+            val rect = Rect(x, y, x + 170, y + 170)
+            val balloon = Balloon(rect, 24, 24, BooleanArray(24 * 24) { true }, false)
+            RenderBubble(rect, "LINE $i", "元", Color.WHITE, Color.BLACK, false, balloon = balloon)
+        }
+        for (n in 1..bubbles.size) {
+            // The pipeline can return new RenderBubble and Rect objects.
+            v.setBubbles(bubbles.take(n).map { it.copy(box = Rect(it.box)) })
+            v.draw(canvas)
+        }
+        assertEquals(210, canvas.stamps.size)
+        assertEquals(20, canvas.stamps.toSet().size)
+    }
+
+    @Test
+    fun `stamp reuse tracks mask and fill pixels independently of lettering and forgets old pages`() {
+        val v = view()
+        val canvas = StampCanvas()
+        val fill = Bitmap.createBitmap(100, 70, Bitmap.Config.ARGB_8888)
+        var b = bubble("FIRST").copy(fill = fill)
+        fun stamp(): Bitmap {
+            canvas.stamps.clear()
+            v.setBubbles(listOf(b))
+            v.draw(canvas)
+            return canvas.stamps.single()
+        }
+        var last = stamp()
+        assertSame(last, stamp())
+        fun changed(update: () -> Unit) {
+            update()
+            val next = stamp()
+            assertNotSame(last, next)
+            last = next
+        }
+        b = b.copy(translated = "POLISHED")
+        assertSame(last, stamp())
+        changed { fill.eraseColor(Color.YELLOW) }
+        changed { b.balloon!!.mask[3550] = false }
+        v.textScale = 1.2f
+        assertSame(last, stamp())
+        changed { v.setBubbles(emptyList()) }
+        changed { v.clear() }
+    }
+
+    @Test
+    fun `reused cards follow new neighbours just as on a fresh page`() {
+        val v = view()
+        val a = RenderBubble(Rect(220, 500, 480, 580), "FIRST LINE", "一", Color.WHITE, Color.BLACK, false)
+        val b = RenderBubble(Rect(240, 510, 500, 590), "NEXT LINE", "二", Color.WHITE, Color.BLACK, false)
+        fun draw(view: BubbleOverlayView) = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
+            .also { view.draw(Canvas(it)) }
+        for (snapshot in listOf(listOf(a), listOf(b, a), listOf(a, b), listOf(b))) {
+            v.setBubbles(snapshot)
+            val fresh = view().apply { setBubbles(snapshot) }
+            assertEquals(fresh.placedRects(), v.placedRects())
+            assertTrue(draw(fresh).sameAs(draw(v)))
+        }
     }
 
     @Test

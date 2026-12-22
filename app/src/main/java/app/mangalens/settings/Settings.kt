@@ -86,7 +86,7 @@ data class AppSettings(
      * BubbleOverlayView.veiled). The price is a page a fifth darker.
      */
     val noGhosts: Boolean = true,
-    val stabilityMs: Int = 350,
+    val stabilityMs: Int = 120,
     val ignoreTopPct: Float = 0.03f,
     val ignoreBottomPct: Float = 0.02f,
     /**

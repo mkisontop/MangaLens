@@ -32,6 +32,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
+import androidx.core.view.doOnPreDraw
 import app.mangalens.MainActivity
 import app.mangalens.MangaLensApp
 import app.mangalens.R
@@ -60,11 +61,14 @@ import app.mangalens.translate.TranslationCache
 import app.mangalens.translate.TranslationService
 import app.mangalens.translate.WorkMemory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -72,6 +76,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Foreground service that owns the MediaProjection capture and drives the live
@@ -123,17 +128,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         /** Thumb rows of drift (~2% of the screen) that count as scrolling. */
         private const val SLOW_SCROLL_MIN_ROWS = 2
 
-        /**
-         * Quiet time after which the frame is read ahead of the stability
-         * window. OCR and balloon detection are the slow half of a pass and
-         * need nothing but the frame, so they start as soon as the screen
-         * settles; by the time the reader has provably stopped, the page is
-         * usually already read and only translation remains. Painting still
-         * waits for the full window, so a brief pause never flashes cards.
-         */
-        private const val EARLY_ANALYSIS_MS = 150L
-
-        /** The ticker's beat while nothing is due sooner: warming the connection, checking the quiet. */
+        /** Watches the auto-scroller even when it drags through a blank gutter. */
         private const val TICK_MS = 60L
 
         /** A look at one screen long enough for a phone's radio to have gone idle. */
@@ -145,14 +140,6 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
          * Identical frames differ by capture noise only, well under one.
          */
         private const val PREPARED_MAX_DRIFT = 1.2
-
-        /**
-         * Spacing between the frames actually looked at. A dozen a second
-         * is plenty for a 350 ms stability window, and every frame not
-         * looked at is a full-screen copy not made. The last frame of a
-         * burst is never skipped, whatever the spacing — see [FrameGate].
-         */
-        private const val FRAME_INTERVAL_MS = 80L
 
         /**
          * How long the cells a mask has just given up stay excluded. A card
@@ -224,6 +211,18 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
          * as a running one.
          */
         val pausedState = MutableStateFlow(false)
+
+        /** Changes to appearance or scrolling controls need no new AI request. */
+        internal fun readChanged(before: AppSettings, after: AppSettings): Boolean =
+            before.copy(
+                textScale = after.textScale,
+                bgOpacity = after.bgOpacity,
+                autoScrollButton = after.autoScrollButton,
+                scrollLevel = after.scrollLevel,
+                smartScroll = after.smartScroll,
+                darkGaps = after.darkGaps,
+                gapShade = after.gapShade,
+            ) != after
 
         /**
          * Whether the screen moved between two frames. While our own
@@ -346,6 +345,13 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     @Volatile private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private lateinit var captureDispatcher: CoroutineDispatcher
+    private val schedule = ScanSchedule(SystemClock::uptimeMillis)
+    private var scanJob: Job? = null
+    private var nextReadAt = 0L
+    private var glidingAt = 0L
+    private var pendingClear: ScanSchedule.Clear? = null
+    private val draws = DrawWindow()
 
     private var controller: OverlayController? = null
 
@@ -369,9 +375,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     private val frameLock = Any()
     private var latestBitmap: Bitmap? = null
 
-    /** When [latestBitmap] was captured, on the shade's clock; and when the frame last grabbed was. */
-    @Volatile private var latestBitmapAtMs = 0.0
-    @Volatile private var grabbedAtMs = 0.0
+    /** [latestBitmap]'s timestamp on the shade's clock. Guarded by [frameLock]. */
+    private var latestBitmapAtMs = 0.0
+    private class Frame(val bitmap: Bitmap, val atMs: Double, val thumb: IntArray)
     private var prevThumb: IntArray? = null
 
     /**
@@ -439,28 +445,13 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val bitmap: Bitmap,
         /** The frame's thumbnail, taken as it was grabbed, to tell at once whether the screen has moved on. */
         val thumb: IntArray,
+        val settings: AppSettings,
     ) {
-        lateinit var job: Deferred<Pair<IntArray, TranslatePipeline.Analysis>>
-
-        /**
-         * The AI read of this frame, started alongside its analysis: with
-         * Gemini the page goes to the model the moment the screen is still,
-         * so the answer is already streaming by the time the reader has
-         * provably stopped. It is not a child of the analysis job and must
-         * be cancelled explicitly whenever the frame is abandoned.
-         */
-        @Volatile var read: PendingRead? = null
-        @Volatile private var dropped = false
-
-        fun adopt(r: PendingRead?) {
-            read = r
-            if (dropped) r?.cancel()
-        }
-
-        fun drop() {
-            dropped = true
-            read?.cancel()
-        }
+        lateinit var job: Deferred<TranslatePipeline.Analysis>
+        // Encoding and its network child share one cancellation boundary.
+        // The pass needs the resulting stream, not its final answer.
+        var readJob: Job? = null
+        val encoded = CompletableDeferred<PendingRead?>()
     }
 
     private var prepared: Prepared? = null
@@ -478,7 +469,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     // latest complete frame; the other is being written.
     private var frameA: Bitmap? = null
     private var frameB: Bitmap? = null
-    private val gate = FrameGate(FRAME_INTERVAL_MS)
+    private val gate = FrameGate(ScanSchedule.FRAME_INTERVAL_MS)
     private val recheckRunnable = Runnable { recheck() }
 
     /**
@@ -514,18 +505,18 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     private var stirredAt: LongArray? = null
     private var stirredFor: IntArray? = null
 
-    @Volatile private var lastFrameAt = 0L
 
     /**
      * Until when our own painting or clearing is still settling on screen.
      * Meanwhile frame differencing looks only past the overlays (see
-     * [frameMoved]) and no pass starts.
+     * [frameMoved]). A new stop never inherits this delay.
      */
     @Volatile private var suppressUntil = 0L
     @Volatile private var state = State.SCANNING
     @Volatile private var paused = false
 
     private var translateJob: Job? = null
+    private var waitingForTapFrame = false
 
     /** The alert last shown, so the same one is not shown again; see [showAlert]. Main thread only. */
     private var alerted: String? = null
@@ -565,7 +556,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             val s = settings
             val exclusions = controller?.overlayExclusions() ?: emptyList()
             return withContext(Dispatchers.Default) {
-                val bmp = grabFrame() ?: return@withContext null
+                val bmp = grabFrame()?.bitmap ?: return@withContext null
                 try {
                     BalloonFinder.analyze(
                         bmp, (bmp.height * s.ignoreTopPct).toInt(), (bmp.height * s.ignoreBottomPct).toInt(), exclusions,
@@ -595,8 +586,16 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 // A new key gets its own verdict, even when it is the same
                 // words the old key earned.
                 if (s.apiKey != settings.apiKey || s.provider != settings.provider) alerted = null
+                val changed = settingsLoaded && readChanged(settings, s)
                 settings = s
                 settingsLoaded = true
+                if (changed) {
+                    // A read and all its requests belong to one configuration.
+                    takeDown()
+                    lastShown = emptyList()
+                    shownOn = null
+                    draws.clear()
+                }
                 controller?.bubbleView?.let { v ->
                     v.textScale = s.textScale
                     v.bgOpacity = s.bgOpacity
@@ -609,6 +608,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     a.smart = s.smartScroll
                 }
                 updateVeil()
+                scheduleScan()
             }
         }
     }
@@ -657,7 +657,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         projection = mp
         val thread = HandlerThread("mangalens-capture").also { it.start() }
         captureThread = thread
-        captureHandler = Handler(thread.looper)
+        captureHandler = Handler(thread.looper).also {
+            captureDispatcher = it.asCoroutineDispatcher().immediate
+        }
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 scope.launch { stopSelf() }
@@ -726,6 +728,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         works.startNewWork()
         running.value = true
         startTicker()
+        scheduleScan()
         setPill(
             if (settings.mode == CaptureMode.AUTO) "I'm on! Stop scrolling and I'll translate"
             else "I'm on! Tap 文\u2060A to translate a page",
@@ -750,10 +753,20 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val (w, h, dpi) = displaySize()
         capW = w
         capH = h
+        pendingClear = null
+        nextReadAt = 0L
+        maskEpoch++
+        overlayMask = currentOverlayMask()
         // Three buffers: one may be held across the frame interval (see
         // [FrameGate]), one is being acquired, and the display always has
         // one left to draw into.
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        val old = imageReader
+        imageReader = reader
+        // The handover is ordered before the new reader's callbacks. A
+        // callback already copying from the old surface can finish safely.
+        releaseFrameBuffers()
+        onCaptureThread(captureHandler) { runCatching { old?.close() } }
         reader.setOnImageAvailableListener({ r -> onFrame(r) }, captureHandler)
         val vd = virtualDisplay
         if (vd == null) {
@@ -771,8 +784,6 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             vd.resize(w, h, dpi)
             vd.surface = reader.surface
         }
-        imageReader?.let { old -> onCaptureThread(captureHandler) { runCatching { old.close() } } }
-        imageReader = reader
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -781,14 +792,16 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val (w, h, _) = displaySize()
         if (w != capW || h != capH) {
             takeDown()
-            releaseFrameBuffers()
+            shownOn = null
             setupDisplay()
             applyShadeSettings()
+            scheduleScan()
         }
     }
 
     /** Runs on the capture HandlerThread. */
     private fun onFrame(reader: ImageReader) {
+        if (reader !== imageReader) return
         // Stop and rotation close the reader on this thread, so never under a
         // frame being copied, but a callback queued before the close still
         // arrives for the closed reader, which throws rather than returning
@@ -798,8 +811,13 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         } catch (_: IllegalStateException) {
             null
         } ?: return
+        arrived(image)
+    }
+
+    /** The gate owns the image now, including while a frame waits. */
+    private fun arrived(image: Image) {
         val now = SystemClock.uptimeMillis()
-        lastFrameAt = now
+        schedule.pending(now)
         // The dark gaps follow the page frame by frame, not at the loop's pace below.
         shade?.onFrame(image, screenLevel)
         when (gate.arrival(now)) {
@@ -833,7 +851,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             dropHeld()
             image = newer
             arrivedAt = now
-            lastFrameAt = now
+            schedule.pending(now)
         } else {
             image = heldImage ?: run {
                 gate.recheckIdle()
@@ -871,21 +889,26 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      * or the page changed. Runs on the capture HandlerThread; closes [image].
      */
     private fun process(image: Image, now: Long) {
+        var sampled: IntArray? = null
         try {
             val level = screenLevel
             // when this frame was on the screen, on the dark gaps' clock: what was drawn over it then is what it carries
             val shownAtMs = GapClock.frameMs(image.timestamp)
             val bmp = imageToBitmap(image)
-            synchronized(frameLock) {
-                latestBitmap = bmp
-                latestLevel = level
-                latestBitmapAtMs = shownAtMs
-            }
             val thumb = FrameStability.grayThumb(bmp, capW, capH)
             if (level != 1f) FrameStability.lift(thumb, 1f / level)
             // Our own dark gaps are in the capture; the detectors below were written for a
             // page with white ones, so the thumbnail is made to read as the page would.
             shade?.correctThumb(thumb, capW, capH, shownAtMs)
+            // Publish the exact same captured image, shade time and motion
+            // baseline together. A concurrent auto-scroll probe also grabs
+            // frames and must never overwrite a translation's shade time.
+            synchronized(frameLock) {
+                latestBitmap = bmp
+                latestLevel = level
+                latestBitmapAtMs = shownAtMs
+                latestThumb = thumb
+            }
             val mask = overlayMask
             // Our own painting and clearing is motion too, as far as
             // frame-to-frame differencing can tell. For the moments around
@@ -899,9 +922,10 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             val prev = prevThumb
             val moved = frameMoved(prev, thumb, mask, ownPaintSettling = now < suppressUntil)
             prevThumb = thumb
-            latestThumb = thumb
+            sampled = thumb
             if (moved) {
-                slowRefThumb = null
+                slowRefThumb = thumb
+                slowRefAt = now
                 scrolled(now)
                 return
             }
@@ -910,17 +934,20 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             // cards are up, the cumulative check below accumulates. It looks
             // only past the mask, so our own painting never reads as drift.
             val ref = slowRefThumb
-            if (ref == null) {
+            val refresh = now - slowRefAt >= SLOW_SCROLL_SAMPLE_MS
+            // A final small step can be the only image before a short
+            // stability window closes. Check it against the long baseline.
+            if (ref != null && (state == State.SCANNING || refresh) &&
+                kotlin.math.abs(FrameStability.verticalShift(ref, thumb, mask)) >= SLOW_SCROLL_MIN_ROWS
+            ) {
                 slowRefThumb = thumb
                 slowRefAt = now
-            } else if (now - slowRefAt >= SLOW_SCROLL_SAMPLE_MS) {
-                val drift = FrameStability.verticalShift(ref, thumb, mask)
+                scrolled(now)
+                return
+            }
+            if (ref == null || refresh) {
                 slowRefThumb = thumb
                 slowRefAt = now
-                if (kotlin.math.abs(drift) >= SLOW_SCROLL_MIN_ROWS) {
-                    scrolled(now)
-                    return
-                }
             }
             // The page is compared against the page we translated, from the
             // moment it is grabbed until its cards come down. The comparison
@@ -952,6 +979,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             return
         } finally {
             runCatching { image.close() }
+            sampled?.let { schedule.sampled(it, now, moved = lastMotionAt == now) }
         }
     }
 
@@ -980,8 +1008,14 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      */
     private fun releaseFrameBuffers() {
         onCaptureThread(captureHandler) {
+            captureHandler?.removeCallbacks(recheckRunnable)
             dropHeld()
-            synchronized(frameLock) { latestBitmap = null }
+            gate.reset()
+            schedule.reset()
+            synchronized(frameLock) {
+                latestBitmap = null
+                latestThumb = null
+            }
             frameA?.recycle()
             frameB?.recycle()
             frameA = null
@@ -1028,6 +1062,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         // changing cannot pass for. Whatever stop comes next gets the full
         // budget of page-change cancels again.
         if (!pageChanged) midPassCancels = 0
+        if (waitingForTapFrame) return
         when (state) {
             State.TRANSLATING -> {
                 if (pageChanged) midPassCancels++
@@ -1040,8 +1075,12 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             }
             // Between stops the only thing left to throw away is a frame
             // read ahead, which the screen no longer shows.
-            State.SCANNING -> if (!pageChanged) discardPrepared()
+            State.SCANNING -> if (!pageChanged) {
+                scanJob?.cancel()
+                discardPrepared()
+            }
         }
+        scheduleScan()
     }
 
     /**
@@ -1052,6 +1091,8 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      * cards show. Main thread only.
      */
     private fun takeDown() {
+        scanJob?.cancel()
+        waitingForTapFrame = false
         translateJob?.cancel()
         discardPrepared()
         state = State.SCANNING
@@ -1109,7 +1150,20 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
 
     /** Clears cards and the mask that described them. Main thread only. */
     private fun clearCards() {
-        controller?.bubbleView?.clear()
+        val view = controller?.bubbleView ?: return
+        if (view.hasBubbles() || view.debugStrokeRects().isNotEmpty()) {
+            // A captured card can outlive clear(). Wait for the redraw and
+            // an image newer than it, even on a static tap-to-turn page.
+            val clear = ScanSchedule.Clear(SystemClock.uptimeMillis())
+            pendingClear = clear
+            view.doOnPreDraw {
+                view.post {
+                    clear.drawnAt.complete(SystemClock.uptimeMillis())
+                    view.postInvalidateOnAnimation()
+                }
+            }
+        }
+        view.clear()
         setOverlayMask(currentOverlayMask())
     }
 
@@ -1163,101 +1217,135 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         }
     }
 
+    /** Only the auto-scroller needs polling. Stops are driven by [schedule]. */
     private fun startTicker() {
         scope.launch {
             while (isActive) {
-                delay(untilNextTick())
+                delay(TICK_MS)
                 if (paused || settings.mode == CaptureMode.MANUAL) continue
                 val now = SystemClock.uptimeMillis()
-                // Auto-scroll dragging the page is motion, from the finger
-                // coming down to its lift, as a reader's own scroll is. A
-                // glide slow enough to read along with moves the page too
-                // little between frames for frame differencing to see on a
-                // sparse strip, and a blank gutter shows no change at all.
-                // Unseen, it would have a pass read a page on the move, and
-                // one finishing mid-glide would pass for the stop's own.
                 if (autoScroller?.moving == true) {
+                    // A blank gutter can glide without any changed cells.
                     pipeline.warm(settings, afterIdle = now - lastMotionAt >= LONG_LOOK_MS)
+                    glidingAt = now
                     lastMotionAt = now
+                    scanJob?.cancel()
                     if (state != State.SCANNING || preparing || midPassCancels > 0) onMotion()
-                    continue
-                }
-                if (projection == null || state != State.SCANNING) continue
-                // The reader is scrolling toward the next stop: have the
-                // connection open by the time they get there.
-                if (now - lastMotionAt < 200) pipeline.warm(settings)
-                // Not held behind suppressUntil: that masks our own painting
-                // from the motion check, and while scanning the cards are
-                // gone — the scroll that got here cleared them. A reader who
-                // moves on while lines still stream in stopped being read
-                // for up to 0.6 s after the last one landed.
-                if (lastFrameAt <= 0) continue
-                val quiet = now - lastMotionAt
-                if (quiet >= settings.stabilityMs) {
-                    startTranslate(auto = true)
-                } else if (quiet >= EARLY_ANALYSIS_MS && !preparing) {
-                    startPrepare()
+                } else if (state == State.SCANNING) {
+                    if (now - lastMotionAt < 200) pipeline.warm(settings)
+                    scheduleScan()
                 }
             }
         }
     }
 
-    /**
-     * Time to the ticker's next look: a regular beat, but exactly on the
-     * moment the quiet reaches the read-ahead or the stability window, so
-     * neither starts up to a beat late.
-     */
-    private fun untilNextTick(): Long {
-        val quiet = SystemClock.uptimeMillis() - lastMotionAt
-        var next = TICK_MS
-        for (at in longArrayOf(if (preparing) Long.MAX_VALUE else EARLY_ANALYSIS_MS, settings.stabilityMs.toLong())) {
-            if (at > quiet) next = minOf(next, at - quiet)
+    /** One automatic stop. Local analysis, AI read and paint have distinct deadlines. */
+    private fun scheduleScan() {
+        if (scanJob?.isActive == true || !settingsLoaded || paused || projection == null ||
+            settings.mode == CaptureMode.MANUAL || state != State.SCANNING || autoScroller?.moving == true
+        ) return
+        val pass = settings
+        scanJob = scope.launch {
+            awaitClear()
+            val aiAt = ScanSchedule.aiReadMs(pass.stabilityMs)
+            val readAt = if (pipeline.readsAiFirst(pass)) aiAt else pass.stabilityMs
+            val candidate = awaitSample(readAt, nextReadAt)
+            if (autoScroller?.moving == true) return@launch
+            val now = SystemClock.uptimeMillis()
+            if (!candidate.settled(now, pass.stabilityMs) && !preparing &&
+                LlmHttp.setupNeeded(pass) == null
+            ) {
+                // Starting on every step of a slow fling would waste more
+                // than we save. Never defer the actual settled pass.
+                nextReadAt = now + ScanSchedule.READ_AHEAD_SPACING_MS
+                startPrepare(pass)
+            }
+            if (readAt < pass.stabilityMs && preparing) {
+                val current = awaitSample(readAt)
+                if (autoScroller?.moving == true) return@launch
+                prepared?.let { p ->
+                    if (stillOnScreen(p.thumb, current.thumb)) startPreparedRead(p, readAt)
+                    else discardPrepared()
+                }
+            }
+            awaitSample(pass.stabilityMs)
+            if (autoScroller?.moving != true && state == State.SCANNING) startTranslate(auto = true)
         }
-        return next.coerceAtLeast(1L)
     }
 
     /**
-     * Grabs the frame and starts reading it before the stability window
-     * has run out. Nothing is painted from here; [startTranslate] picks the
-     * reading up if the frame is still the one on screen, and any motion
-     * in between throws it away.
+     * No assumption about how quickly a cleared overlay disappears from
+     * the projection. An app-only capture may coalesce the redraw entirely,
+     * so ask the existing display for a fresh surface on a bounded timeout.
      */
-    private fun startPrepare() {
-        // Never read a frame with our own cards on it, nor one no AI can
-        // translate: the pass will only say what is missing.
-        if (controller?.bubbleView?.hasBubbles() == true) return
-        if (!settingsLoaded || LlmHttp.setupNeeded(settings) != null) return
-        val bmp = grabFrame() ?: return
-        val frameAt = grabbedAtMs
+    private suspend fun awaitClear() {
+        val clear = pendingClear ?: return
+        val fresh = withContext(captureDispatcher) {
+            schedule.awaitClear(clear).also { clean ->
+                if (clean) {
+                    slowRefThumb = latestThumb
+                    slowRefAt = SystemClock.uptimeMillis()
+                }
+            }
+        }
+        if (pendingClear !== clear) return
+        if (!fresh) {
+            setupDisplay()
+            applyShadeSettings()
+            return
+        }
+        pendingClear = null
+        maskEpoch++
+        overlayMask = currentOverlayMask()
+    }
+
+    private suspend fun awaitSample(ms: Int, allowReadAt: Long? = null): ScanSchedule.Sample {
+        val floor = glidingAt
+        while (true) {
+            val current = withContext(captureDispatcher) {
+                schedule.await(ms, -1, allowReadAt, movedUntil = floor)
+            }
+            // A tap can enter the hold slot on the hop back to main.
+            if (schedule.isCurrent(current)) return current
+        }
+    }
+
+    /** Start just the local analysis. Never encode or send on the early deadline. */
+    private suspend fun startPrepare(pass: AppSettings) {
+        if (controller?.bubbleView?.hasBubbles() == true || pendingClear != null) return
         val exclusions = controller?.overlayExclusions() ?: emptyList()
         preparing = true
-        // Our own dark gaps are in the capture: the page is read as it would be without them.
-        shade?.unshade(bmp, frameAt)
-        val thumb = FrameStability.grayThumbOf(bmp)
-        val p = Prepared(bmp, thumb)
-        val current = settings
-        // A long enough break ends the work before the read ahead takes
-        // that work's memory with it.
-        works.beginPass(System.currentTimeMillis())
-        p.job = scope.async(Dispatchers.Default) {
-            // Encoding the page for the model and reading it on-device need
-            // nothing from each other: the request is prepared and sent
-            // while the analysis runs. The job ends when both have.
-            launch { p.adopt(pipeline.startRead(bmp, current, readScope)) }
-            thumb to pipeline.analyze(bmp, current, exclusions)
+        val frame = copyForRead() ?: run {
+            preparing = false
+            return
         }
+        val bmp = frame.bitmap
+        val p = Prepared(bmp, frame.thumb, pass)
+        p.job = scope.async(Dispatchers.Default) { pipeline.analyze(bmp, pass, exclusions) }
         prepared = p
     }
 
-    /**
-     * Where AI reads started ahead of a pass run: the service's lifetime,
-     * off the main thread, and outside any one pass's job — a read started
-     * ahead of the stability window outlives the preparation that started
-     * it. Nothing stops such a read but whoever holds it: [abandon] for a
-     * frame read ahead, and the pass's own cleanup once it has taken the
-     * frame over.
-     */
-    private val readScope by lazy { CoroutineScope(scope.coroutineContext + Dispatchers.IO) }
+    /** Lifting a full display through the veil and shade can take a frame. */
+    private suspend fun copyForRead(): Frame? = withContext(Dispatchers.Default) {
+        grabFrame()?.also { shade?.unshade(it.bitmap, it.atMs) }
+    }
+
+    /** The AI-first strip read starts independently of the local job. */
+    private fun startPreparedRead(p: Prepared, quietMs: Int) {
+        if (p.readJob != null || !pipeline.readsAiFirst(p.settings)) return
+        works.beginPass(System.currentTimeMillis())
+        p.readJob = scope.launch(Dispatchers.Default) {
+            val live = withContext(captureDispatcher) { schedule.await(quietMs, -1) }
+            if (isActive && !readChanged(p.settings, settings) && stillOnScreen(p.thumb, live.thumb)) {
+                // startRead encodes synchronously and launches the request
+                // afterwards. If a scroll cancelled this job during encoding,
+                // the request is born cancelled too.
+                p.encoded.complete(pipeline.startRead(p.bitmap, p.settings, this))
+            }
+        }.also { job ->
+            job.invokeOnCompletion { p.encoded.complete(null) }
+        }
+    }
 
     /** Drops the frame read ahead, if any. Main thread only. */
     private fun discardPrepared() {
@@ -1270,15 +1358,21 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     /**
      * Gives up a frame read ahead. Its analysis and its AI read stop, and
      * the frame is freed once nothing can still be looking at it. The read
-     * does not stop with its analysis, since it runs in [readScope], and
+     * does not stop with its analysis, since it runs in a sibling job, and
      * nobody else will cancel it. Left running, it streams on to the end,
      * spends the rate limit on racing requests, and teaches the glossary
      * and cast from a page nobody reads. Main thread only.
      */
     private fun abandon(p: Prepared) {
         p.job.cancel()
-        p.drop()
-        retireLater(p.bitmap)
+        p.readJob?.cancel()
+        scope.launch {
+            // Neither cancellation nor a fixed delay proves a synchronous
+            // image encode has returned. Wait until both owners let go.
+            p.job.join()
+            p.readJob?.join()
+            retireLater(p.bitmap)
+        }
     }
 
     /**
@@ -1292,9 +1386,11 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      * mostly-white pages does and the average hides.
      */
     private fun stillOnScreen(read: IntArray, live: IntArray?): Boolean {
+        if (read === live) return true
         val mask = FrameStability.union(overlayMask, restless)
         return FrameStability.meanDiff(read, live, mask) <= PREPARED_MAX_DRIFT &&
-            FrameStability.changedFraction(read, live, mask) <= PAGE_CHANGE_FRACTION
+            FrameStability.changedFraction(read, live, mask) <= PAGE_CHANGE_FRACTION &&
+            kotlin.math.abs(FrameStability.verticalShift(read, live, mask)) < SLOW_SCROLL_MIN_ROWS
     }
 
     /**
@@ -1322,7 +1418,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val p = prepared ?: return null
         prepared = null
         preparing = false
-        if (p.job.isCancelled) {
+        if (p.job.isCancelled || readChanged(p.settings, settings)) {
             abandon(p)
             return null
         }
@@ -1344,6 +1440,14 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
 
     private fun startTranslate(auto: Boolean) {
         if (state == State.TRANSLATING || !settingsLoaded) return
+        val settings = this.settings
+        val quietMs = ScanSchedule.quietMs(auto, settings.stabilityMs)
+        if (!auto) {
+            scanJob?.cancel()
+            if (prepared == null) preparing = false
+            // A completed pass can still be waiting on its diagnostic draw.
+            translateJob?.cancel()
+        }
         // Translation is the AI's alone. Without a key there is nothing to
         // ask, and a pass would only spin the busy ring to paint nothing,
         // so the reader is told what to add instead — once per stop: a
@@ -1360,24 +1464,34 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             return
         }
         state = State.TRANSLATING
+        waitingForTapFrame = !auto
         translateJob = scope.launch {
-            pushBusy()
+            var busy = false
             // What the pass holds, and must give back however it ends:
             // finished, failed, or cancelled by a scroll or a pause at any
             // point where it suspends. Each is recorded the moment the pass
             // takes it on, before it can suspend again. A frame read ahead is
             // held whole until the pass adopts its bitmap and read in one
             // step. A read started here is recorded as it starts, not once
-            // the page has been analysed. AI reads run outside this job (see
-            // [readScope]), and one missed here would run to its end.
+            // the page has been analysed. Prepared reads can outlive
+            // the local analysis, and one missed here would run to its end.
             var prep: Prepared? = null
             var bmp: Bitmap? = null
             var read: PendingRead? = null
-            // The stop this pass answers (a tap, when asked for by hand), and
-            // when its first English landed: what the reader waits for,
-            // shown with diagnostics on.
-            val stopAt = if (auto) lastMotionAt else SystemClock.uptimeMillis()
-            var firstLineAt = -1L
+            val stopAt = if (auto) maxOf(lastMotionAt, glidingAt) else SystemClock.uptimeMillis()
+            val view = controller?.bubbleView
+            val firstDraw = CompletableDeferred<Long>()
+            val onFirstDraw: () -> Unit = {
+                val elapsed = SystemClock.uptimeMillis() - stopAt
+                // Do not resume a coroutine changing the UI inside onDraw.
+                view?.post { firstDraw.complete(elapsed) }
+            }
+            fun show(cards: List<RenderBubble>, frame: Bitmap?) {
+                if (settings.diagnostics && cards.isNotEmpty() && !firstDraw.isCompleted) {
+                    view?.onNextBubbleDrawn = onFirstDraw
+                }
+                paintCards(cards, frame)
+            }
             // The lines on screen so far, as they streamed in.
             var streamed: List<RenderBubble> = emptyList()
             // The last stop's cards, moved by the scroll, standing in until
@@ -1388,6 +1502,19 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 // next one probably belongs to a different series.
                 works.beginPass(System.currentTimeMillis())
                 shownThumb = null
+                if (!auto) {
+                    if (view?.hasBubbles() == true || view?.debugStrokeRects()?.isNotEmpty() == true) clearCards()
+                    awaitClear()
+                    awaitSample(quietMs)
+                    waitingForTapFrame = false
+                }
+                if (auto && autoScroller?.moving == true) {
+                    state = State.SCANNING
+                    discardPrepared()
+                    return@launch
+                }
+                pushBusy()
+                busy = true
                 val exclusions = controller?.overlayExclusions() ?: emptyList()
 
                 // The page may already have been read: analysis starts as
@@ -1413,7 +1540,14 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     }
                 }
                 prep = taken
-                if (taken != null && auto) {
+                val encoded = if (taken != null) {
+                    // Watch for a tap throughout encoding and local analysis,
+                    // including before the first carried card is painted.
+                    shownThumb = taken.thumb
+                    startPreparedRead(taken, quietMs)
+                    if (taken.readJob != null) taken.encoded.await() else null
+                } else null
+                if (taken != null && auto && stillOnScreen(taken.thumb, latestThumb)) {
                     // A scroll cleared the cards. Those still on screen come
                     // back now, where the measured scroll put their lettering,
                     // rather than once the page is analysed, memory has found
@@ -1421,11 +1555,10 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     // a second more of a raw page after every nudge.
                     carried = carry(taken.bitmap)
                     if (carried.isNotEmpty()) {
-                        firstLineAt = SystemClock.uptimeMillis()
                         lastShown = carried
                         shownOn = pipeline.signatureOf(taken.bitmap)
                         suppressUntil = SystemClock.uptimeMillis() + 600
-                        paintCards(carried, taken.bitmap)
+                        show(carried, taken.bitmap)
                     }
                 }
                 if (taken != null) {
@@ -1440,42 +1573,60 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     // Either the pass adopts the frame and its read, or it
                     // gives both up. It holds them whole no longer.
                     prep = null
-                    if (done != null && stillOnScreen(done.first, latestThumb)) {
+                    if (done != null && stillOnScreen(taken.thumb, latestThumb)) {
                         bmp = taken.bitmap
-                        read = taken.read
-                        shownThumb = done.first
-                        ahead = done.second
+                        read = encoded
+                        ahead = done
                     } else {
                         // The screen moved under the reading, or it failed.
                         // What was carried was for that frame: the fresh one
                         // is grabbed clean of it, and letters its own lines.
                         abandon(taken)
+                        shownThumb = null
+                        if (carried.isNotEmpty()) clearCards()
                         carried = emptyList()
                     }
                 }
                 val analysis: TranslatePipeline.Analysis = ahead ?: run {
-                    val fresh = grabCleanBitmap()
-                    if (fresh == null) {
+                    awaitClear()
+                    awaitSample(quietMs)
+                    val frame = copyForRead()
+                    if (frame == null) {
                         state = State.SCANNING
                         return@launch
                     }
+                    val fresh = frame.bitmap
                     bmp = fresh
+                    shownThumb = frame.thumb
                     // A read the pass starts itself runs as the pass's child.
                     // A scroll or a pause then stops it the moment the pass is
-                    // cancelled, not once analysis next looks up from the
-                    // pixels. A read started ahead cannot be a child: it began
-                    // before the pass did.
+                    // cancelled, even when local analysis is still working.
                     val passScope = CoroutineScope(coroutineContext + Dispatchers.IO)
-                    val frameAt = grabbedAtMs
+                    val live = awaitSample(quietMs)
+                    if ((auto && autoScroller?.moving == true) ||
+                        (midPassCancels < MAX_MID_PASS_CANCELS && !stillOnScreen(frame.thumb, live.thumb))
+                    ) {
+                        shownThumb = null
+                        state = State.SCANNING
+                        return@launch
+                    }
                     withContext(Dispatchers.Default) {
-                        // Our own dark gaps are in the capture: the page is read as it would be without them.
-                        shade?.unshade(fresh, frameAt)
-                        // The model needs nothing analysis produces, so it
-                        // starts first and reads while the page is analysed.
                         read = pipeline.startRead(fresh, settings, passScope)
-                        shownThumb = FrameStability.grayThumbOf(fresh)
                         pipeline.analyze(fresh, settings, exclusions)
                     }
+                }
+                // OCR may have taken much longer than a frame. A tap in
+                // the hold slot must be judged before any further request.
+                val sample = awaitSample(quietMs)
+                if (readChanged(settings, this@ScreenCaptureService.settings) ||
+                    (auto && autoScroller?.moving == true) ||
+                    (midPassCancels < MAX_MID_PASS_CANCELS &&
+                        shownThumb?.let { stillOnScreen(it, sample.thumb) } != true)
+                ) {
+                    clearCards()
+                    shownThumb = null
+                    state = State.SCANNING
+                    return@launch
                 }
                 val passRead = read
 
@@ -1489,7 +1640,6 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                         // rest follows.
                         withContext(Dispatchers.Main.immediate) {
                             if (isActive && state == State.TRANSLATING) {
-                                if (firstLineAt < 0 && partial.bubbles.isNotEmpty()) firstLineAt = SystemClock.uptimeMillis()
                                 streamed = partial.bubbles
                                 // Carried cards give way to the lines this
                                 // pass letters over them, and stay until then.
@@ -1497,7 +1647,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                                 lastShown = shown
                                 shownOn = bmp?.let(pipeline::signatureOf)
                                 suppressUntil = SystemClock.uptimeMillis() + 600
-                                paintCards(shown, bmp)
+                                show(shown, bmp)
                                 if (partial.note == "cleaning art…") {
                                     setPill("✨ cleaning art…")
                                     spoke = true
@@ -1514,8 +1664,8 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 val shown = UpgradeMerge.merge(streamed, result.bubbles)
                 lastShown = shown
                 shownOn = bmp?.let(pipeline::signatureOf)
-                suppressUntil = SystemClock.uptimeMillis() + 500
-                paintCards(shown, bmp)
+                suppressUntil = if (shown.isEmpty()) 0L else SystemClock.uptimeMillis() + 500
+                show(shown, bmp)
                 state = State.SHOWING
                 passes++
                 // A page with dialogue keeps the current work alive and feeds it
@@ -1551,7 +1701,13 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     showAlert(alert)
                 } else if (result.diag != null) {
                     val now = SystemClock.uptimeMillis()
-                    val waited = (if (firstLineAt >= 0) "stop→1st line ${firstLineAt - stopAt} ms · " else "") +
+                    // A final result can be the first drawable batch. Give
+                    // its fade a few frames, never wait on a hidden window.
+                    val timing = if (shown.isEmpty()) "" else {
+                        val firstMs = withTimeoutOrNull(120L) { firstDraw.await() }
+                        draws.record(firstMs, auto) + " · "
+                    }
+                    val waited = timing +
                         (if (carried.isNotEmpty()) "carried ${carried.size} · " else "") +
                         "stop→done ${now - stopAt} ms"
                     setPill("${result.engineLabel.ifBlank { "—" }} · $waited · ${result.diag} · ${works.describe()}")
@@ -1603,24 +1759,10 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 prep?.let { abandon(it) }
                 read?.cancel()
                 bmp?.let { if (isActive) it.recycle() else retireLater(it) }
-                popBusy()
+                if (view != null && view.onNextBubbleDrawn === onFirstDraw) view.onNextBubbleDrawn = null
+                if (busy) popBusy()
             }
         }
-    }
-
-    /**
-     * Returns a copy of the newest frame with our own overlays guaranteed
-     * absent. If overlays are visible they are cleared first and a fresh,
-     * clean frame awaited, so OCR never reads our own English.
-     */
-    private suspend fun grabCleanBitmap(): Bitmap? {
-        val hadOverlays = controller?.bubbleView?.hasBubbles() == true
-        if (hadOverlays) {
-            clearCards()
-            suppressUntil = SystemClock.uptimeMillis() + 900
-            delay(280)
-        }
-        return grabFrame()
     }
 
     /**
@@ -1628,14 +1770,17 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      * null before the first frame has arrived. Always a copy, so the reused
      * capture buffers stay the capture thread's own.
      */
-    private fun grabFrame(): Bitmap? = synchronized(frameLock) {
-        grabbedAtMs = latestBitmapAtMs
+    private fun grabFrame(): Frame? = synchronized(frameLock) {
         latestBitmap?.let { src ->
             val w = capW.coerceAtMost(src.width)
             val h = capH.coerceAtMost(src.height)
-            if (latestLevel != 1f) return@let lifted(src, w, h, 1f / latestLevel)
-            val out = Bitmap.createBitmap(src, 0, 0, w, h)
-            if (out === src) src.copy(Bitmap.Config.ARGB_8888, false) else out
+            val copy = if (latestLevel != 1f) {
+                lifted(src, w, h, 1f / latestLevel)
+            } else {
+                val out = Bitmap.createBitmap(src, 0, 0, w, h)
+                if (out === src) src.copy(Bitmap.Config.ARGB_8888, false) else out
+            }
+            Frame(copy, latestBitmapAtMs, checkNotNull(latestThumb))
         }
     }
 
@@ -1694,8 +1839,12 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         // The automatic boundaries — a long gap, or a run of pages with no
         // dialogue — cover switching series the usual way. This is for going
         // straight from one work to the next with neither.
+        takeDown()
+        lastShown = emptyList()
+        shownOn = null
         works.startNewWork()
         pipeline.forgetRecent()
+        scheduleScan()
         answer("new series · old names forgotten", 2000)
     }
 
@@ -1712,6 +1861,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             answer("napping · tap 文\u2060A to wake me", 1600)
         } else {
             answer("awake!", 1200)
+            scheduleScan()
         }
         pausedState.value = paused
         controller?.setPaused(paused)

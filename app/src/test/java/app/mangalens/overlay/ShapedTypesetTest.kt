@@ -61,6 +61,55 @@ class ShapedTypesetTest {
         assertEquals(1, shaper.greedyLines(100f))
     }
 
+    @Test
+    fun `a block too tall for the balloon stops at the first impossible line`() {
+        var calls = 0
+        val shaper = TypeSet.Shaper(List(24) { "WORD" }.joinToString(" ")) {
+            calls++
+            it.length.toFloat()
+        }
+        assertEquals(3, shaper.greedyLines(5f, maxLines = 2))
+        assertEquals(2, calls)
+        assertEquals(24, shaper.greedyLines(5f))
+    }
+
+    @Test
+    fun `changing size remeasures widths and reuses the same breaks only when they still fit`() {
+        var scale = 2f
+        val shaper = TypeSet.Shaper("AA BB   CC DD") { it.length * scale }
+        val caps = floatArrayOf(5f, 5f)
+        assertNull(shaper.fit(caps))
+        assertEquals(4f, shaper.widestWord)
+        scale = 1f
+        shaper.resetSize()
+        assertEquals(2f, shaper.widestWord)
+        val fit = shaper.fit(caps)!!
+        assertEquals(listOf("AA BB", "CC DD"), fit.lines)
+        assertEquals(0f, fit.cost)
+        assertNull(shaper.fit(caps, penalty = 0.25f, bestScore = 0.25f))
+        assertEquals(fit.lines, shaper.fit(caps, penalty = 0.25f, bestScore = 0.26f)!!.lines)
+    }
+
+    @Test
+    fun `rejected sizes measure only words and a two-line fit only measures reachable spans once`() {
+        val words = List(24) { "W${it.toString().padStart(3, '0')}" }
+        var calls = 0
+        val shaper = TypeSet.Shaper(words.joinToString("  ")) {
+            calls++
+            it.length.toFloat()
+        }
+        assertEquals(4f, shaper.widestWord)
+        assertEquals(words.size, calls)
+        assertEquals(2, shaper.greedyLines(59f))
+        val caps = floatArrayOf(59f, 59f)
+        val fit = shaper.fit(caps)!!
+        assertEquals(words.chunked(12).map { it.joinToString(" ") }, fit.lines)
+        val firstPass = calls
+        assertTrue("too many measurements ($calls)", calls <= 3 * words.size)
+        repeat(13) { assertEquals(fit.lines, shaper.fit(caps)!!.lines) }
+        assertEquals(firstPass, calls)
+    }
+
     // ---- BalloonShape: the interior measured row by row ----
 
     /** An ellipse [mw] x [mh] with a tail hanging off its lower left. */
