@@ -913,25 +913,30 @@ class PageReaderTest {
 
     @Test
     fun `an overload that lasts walks down every stand-in, then fails the read`() = runBlocking {
-        val transport = FakeTransport { _, _, _ -> throw GeminiHttpException(503, "The model is overloaded.") }
+        // Start both primaries before refusing either one. Without the barrier
+        // a scheduled primary can enter the transport midway down the chain.
+        val bothStarted = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, model, _ ->
+            if (model == settings.model) {
+                if (call == 1) bothStarted.complete(Unit)
+                bothStarted.await()
+            }
+            throw GeminiHttpException(503, "The model is overloaded.")
+        }
         try {
             withTimeout(5_000) { reader(transport, race = 2, staggerMs = 0, retryMs = 50).read(page(), SourceLang.JA) }
             fail("expected the overload to fail the read")
         } catch (e: GeminiHttpException) {
             assertEquals(503, e.code)
         }
-        // The stand-in joins while the second racer is still out, so the two
-        // may reach the transport in either order; the walk down is the same.
         val asked = transport.calls.map { it.first }
         assertEquals(
             listOf(
                 settings.model, settings.model,
                 "gemini-3.6-flash", "gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-flash-lite-latest",
-            ).sorted(),
-            asked.sorted(),
+            ),
+            asked,
         )
-        assertEquals(settings.model, asked.first())
-        assertEquals(listOf("gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-flash-lite-latest"), asked.takeLast(3))
     }
 
     @Test
