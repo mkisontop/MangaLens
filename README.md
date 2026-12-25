@@ -19,8 +19,8 @@ while your AI provider reads newly revealed dialogue.
 · [all releases](https://github.com/mkisontop/mangalens/releases)
 · [changelog](CHANGELOG.md)
 
-The current release is [**2.1.0**](https://github.com/mkisontop/MangaLens/releases/tag/v2.1.0).
-If you have 2.0.0 or any official version since 0.9.2, open **MangaLens.apk**
+The current release is [**2.2.0**](https://github.com/mkisontop/MangaLens/releases/tag/v2.2.0).
+If you have 2.1.0 or any official version since 0.9.2, open **MangaLens.apk**
 and choose **Update**. Leave MangaLens installed to keep your settings
 and keys. Still on 0.9.1? Follow the [one-time update instructions](#one-time-update-from-091).
 
