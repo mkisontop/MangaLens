@@ -51,6 +51,57 @@ class BalloonFinderTest {
         assertArrayEquals(intArrayOf(6, 8, 9, 11, 13, 14), planes.max)
     }
 
+    @Test
+    fun `recent scans require the same detection inputs and evict old grids`() {
+        val recent = BalloonFinder.RecentScans()
+        var calls = 0
+        val excluded = Rect(10, 10, 20, 20)
+        fun read(mean: Int = 150, low: Int = 30, high: Int = 200, top: Int = 0, bottom: Int = 0, w: Int = 100) {
+            val planes = BalloonFinder.Planes(1, 1, intArrayOf(mean), intArrayOf(low), intArrayOf(high))
+            recent.find(w, 200, top, bottom, listOf(excluded), planes) {
+                calls++
+                PageScan(emptyList(), emptyList())
+            }
+        }
+        read()
+        read(low = 31)
+        read()
+        assertEquals(2, calls)
+        read(high = 201)
+        read()
+        assertEquals(4, calls)
+        read(mean = 151)
+        read(top = 1)
+        read(bottom = 1)
+        read(w = 101)
+        excluded.offset(1, 0)
+        read(w = 101)
+        read(w = 101)
+        assertEquals(9, calls)
+    }
+
+    @Test
+    fun `repeated page has independent masks and rectangles and a changed page is scanned again`() {
+        val recent = BalloonFinder.RecentScans()
+        val (bitmap, _) = page(toned = true)
+        val first = BalloonFinder.analyze(bitmap, recent = recent)
+        val original = first.balloons.first()
+        val box = Rect(original.box)
+        val mask = original.mask.copyOf()
+        original.box.setEmpty()
+        original.mask.fill(false)
+        val second = BalloonFinder.analyze(bitmap, recent = recent).balloons.first()
+        assertEquals(box, second.box)
+        assertArrayEquals(mask, second.mask)
+        second.box.setEmpty()
+        second.mask.fill(false)
+        val third = BalloonFinder.analyze(bitmap, recent = recent).balloons.first()
+        assertEquals(box, third.box)
+        assertArrayEquals(mask, third.mask)
+        bitmap.eraseColor(Color.WHITE)
+        assertTrue(BalloonFinder.analyze(bitmap, recent = recent).balloons.isEmpty())
+    }
+
     /** Diagonal hatching, as heavy screentone reads to the detector. */
     private fun hatch(canvas: Canvas, area: Rect) {
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {

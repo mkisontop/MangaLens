@@ -229,6 +229,7 @@ object BalloonFinder {
         ignoreTopPx: Int = 0,
         ignoreBottomPx: Int = 0,
         exclusions: List<Rect> = emptyList(),
+        recent: RecentScans? = null,
     ): PageScan {
         val scale = min(1f, WORK_DIM.toFloat() / max(bitmap.width, bitmap.height))
         val w = max(1, (bitmap.width * scale).toInt())
@@ -236,6 +237,74 @@ object BalloonFinder {
         if (w < 16 || h < 16) return PageScan(emptyList(), emptyList())
 
         val planes = Planes.of(bitmap, w, h)
+        if (recent != null) {
+            return recent.find(bitmap.width, bitmap.height, ignoreTopPx, ignoreBottomPx, exclusions, planes) {
+                detect(planes, scale, bitmap, ignoreTopPx, ignoreBottomPx, exclusions)
+            }
+        }
+        return detect(planes, scale, bitmap, ignoreTopPx, ignoreBottomPx, exclusions)
+    }
+
+    /**
+     * A reread or a page turn back can skip all five flood passes. Compare
+     * every input to detection, including the extremes that preserve thin
+     * outlines. This remembers only geometry. OCR, text identity and cache
+     * validation still see the current full-resolution pixels.
+     */
+    class RecentScans {
+        private class Entry(
+            val width: Int,
+            val height: Int,
+            val top: Int,
+            val bottom: Int,
+            val exclusions: List<Rect>,
+            val cells: ByteArray,
+            val scan: PageScan,
+        )
+
+        private val entries = ArrayDeque<Entry>()
+
+        // The resolver and overlay receive mutable Android rectangles and masks.
+        // Do not share them across reads, even when two reads overlap.
+        private fun PageScan.duplicate() = PageScan(
+            balloons.map { it.copy(box = Rect(it.box), mask = it.mask.copyOf()) },
+            panels.map { Rect(it) },
+        )
+
+        internal fun find(
+            width: Int, height: Int, top: Int, bottom: Int, exclusions: List<Rect>,
+            planes: Planes, detect: () -> PageScan,
+        ): PageScan {
+            // Three luminance bytes per cell, at most 1.18 MiB per grid.
+            val cells = ByteArray(planes.mean.size * 3)
+            for (i in planes.mean.indices) {
+                cells[3 * i] = planes.mean[i].toByte()
+                cells[3 * i + 1] = planes.min[i].toByte()
+                cells[3 * i + 2] = planes.max[i].toByte()
+            }
+            val hit = synchronized(entries) {
+                entries.firstOrNull {
+                    it.width == width && it.height == height && it.top == top && it.bottom == bottom &&
+                        it.exclusions == exclusions && it.cells.contentEquals(cells)
+                }
+            }
+            if (hit != null) return hit.scan.duplicate()
+            val scan = detect()
+            val entry = Entry(width, height, top, bottom, exclusions.map { Rect(it) }, cells, scan.duplicate())
+            synchronized(entries) {
+                if (entries.size == 2) entries.removeLast()
+                entries.addFirst(entry)
+            }
+            return scan
+        }
+    }
+
+    private fun detect(
+        planes: Planes, scale: Float, bitmap: Bitmap,
+        ignoreTopPx: Int, ignoreBottomPx: Int, exclusions: List<Rect>,
+    ): PageScan {
+        val w = planes.w
+        val h = planes.h
         // A screen entirely made of gutter cells of one polarity cannot
         // hold a panel or any lettering of the opposite polarity.
         if (planes.min.all { it >= PAPER_FLOOR } || planes.max.all { it < SOLID_DARK }) {

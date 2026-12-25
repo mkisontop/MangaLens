@@ -82,9 +82,8 @@ See the [release notes](CHANGELOG.md#200) for lettering and scrolling fixes.
    [No ghosts](#no-ghosts)).
 5. Scroll on — the overlays clear instantly so the page underneath is never
    obscured mid-motion, and the next stop translates itself. Lettering you
-   already read repaints straight away wherever it has scrolled to, and a
-   page you scroll back to re-paints from cache: no re-translation, no extra
-   cost.
+   already read can reappear while newly revealed lines are translated.
+   A verified page from the cache can return without a new translation.
 
 A floating **文A** button is always available, with a busy ring while a pass
 runs. **Tap** pauses and resumes in hands-free mode, and translates the page
@@ -451,10 +450,11 @@ Key details:
 - **Motion clears, stillness translates**: the moment real motion is seen the
   overlays vanish, so a translation is never left hovering over content it no
   longer matches — a stale card painted confidently in the wrong place reads
-  as true, and no card at all is strictly better. When the screen settles the
-  loop re-detects and re-paints from scratch; anything seen before comes
-  straight out of the cache, so scrolling back and forth costs nothing and
-  never re-bills.
+  as true, and no card at all is strictly better. When the screen settles,
+  MangaLens checks the current pixels. It can reuse balloon and panel outlines
+  from the last two scans if the entire detection grid, dimensions, margins
+  and excluded areas match. It verifies the lettering separately before
+  reusing cached English. Changed or missing lines may need a new request.
 - **A drifting box is never trusted over the page**: an answer the vision
   model returns without a region id carries its own geometry, which drifts —
   far enough to land a shout balloon's line over the chapter title art. Its

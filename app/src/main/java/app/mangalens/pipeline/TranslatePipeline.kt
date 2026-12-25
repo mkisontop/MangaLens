@@ -166,6 +166,9 @@ class TranslatePipeline(
 
     private val memory = ItemMemory()
 
+    @Volatile
+    private var recentScans = BalloonFinder.RecentScans()
+
     /** The last frame whose lettering was read in full, for telling how far the next one scrolled. */
     @Volatile
     private var seen: Seen? = null
@@ -282,6 +285,7 @@ class TranslatePipeline(
     /** Forgets lettering remembered from earlier stops. */
     fun forgetRecent() {
         memory.clear()
+        recentScans = BalloonFinder.RecentScans()
         seen = null
         synchronized(recentSeen) { recentSeen.clear() }
     }
@@ -328,7 +332,7 @@ class TranslatePipeline(
         // patch over it. Detection and OCR read the same frame and neither
         // waits on the other, so they run side by side.
         val scanJob = async(Dispatchers.Default) {
-            BalloonFinder.analyze(bitmap, ignoreTop, ignoreBottom, exclusions)
+            BalloonFinder.analyze(bitmap, ignoreTop, ignoreBottom, exclusions, recentScans)
         }
         if (readsAiFirst(settings) && useVision) {
             val none = OcrEngine.Result(emptyList(), settings.sourceLang)

@@ -5,6 +5,7 @@
 - Gemini's two page requests use independent connections. A stalled connection can no longer block both attempts. The app finishes a completed stream without waiting for the server to disconnect.
 - OCR and page matching can run together. Lines appear as soon as their positions are confirmed, including when a stream pauses. Follow-up translations also appear as they arrive.
 - New text draws at full opacity. The reader does less work copying frames, matching earlier pages and checking motion.
+- Rereads can reuse recent balloon and panel outlines when all detection inputs match. The reader still checks the current lettering before replaying English.
 - AI-only stays on by default. **Tweaks → More options → Local previews** can show temporary on-device translations of recognized speech balloons while the AI works. The first language download requires Wi-Fi.
 - **Diagnostics** separates the time to new AI text from local previews and the first visible draw, which can include reused lines.
 
