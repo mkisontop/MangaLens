@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import app.mangalens.ocr.OcrEngine
 import app.mangalens.ocr.OcrLine
+import app.mangalens.settings.AiReasoning
 import app.mangalens.settings.AiVisionMode
 import app.mangalens.settings.AppSettings
 import app.mangalens.settings.LlmProvider
@@ -20,6 +21,7 @@ import app.mangalens.translate.ItemKind
 import app.mangalens.translate.LlmEngine
 import app.mangalens.translate.PageItem
 import app.mangalens.translate.PageKey
+import app.mangalens.translate.PageReader
 import app.mangalens.translate.PendingRead
 import app.mangalens.translate.PreviewTranslator
 import app.mangalens.translate.StoryContext
@@ -96,6 +98,17 @@ class AiOnlyReadTest {
         override fun cancel() = Unit
     }
 
+    /** Keep the image stream open until the test has exercised its spare. */
+    private class EarlyRead(
+        items: List<PageItem>,
+        before: suspend () -> Unit,
+        private val offer: suspend (List<String>, SourceLang, suspend (Int, String) -> Unit) -> Unit,
+    ) : PendingRead by CannedRead(items, before = before) {
+        override val isActive: Boolean get() = true
+        override suspend fun translateEarly(texts: List<String>, lang: SourceLang, onLine: suspend (Int, String) -> Unit) =
+            offer(texts, lang, onLine)
+    }
+
     private companion object {
         const val OCR_MS = 2500L
     }
@@ -132,6 +145,7 @@ class AiOnlyReadTest {
 
     @Before
     fun setUp() {
+        PageReader.resetCalm()
         GeminiApi.resetLearned()
         StoryContext.reset()
     }
@@ -140,6 +154,7 @@ class AiOnlyReadTest {
     fun tearDown() {
         server?.close()
         GeminiApi.base = GeminiApi.BASE
+        PageReader.resetCalm()
         GeminiApi.resetLearned()
         StoryContext.reset()
     }
@@ -297,7 +312,13 @@ class AiOnlyReadTest {
         c.drawColor(Color.rgb(236, 236, 232))
         val items = lines.map { (cy, text) ->
             val size = 26f
-            val oval = RectF(210f, cy - 90, 510f, cy + 90)
+            // A couple of strokes in the normal six-character balloon look
+            // like an empty panel to the detector. Fit the oval to short replies.
+            val oval = when (text.length) {
+                1 -> RectF(325f, cy - 33, 395f, cy + 33)
+                2 -> RectF(310f, cy - 36, 410f, cy + 36)
+                else -> RectF(210f, cy - 90, 510f, cy + 90)
+            }
             c.drawOval(oval, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
             c.drawOval(oval, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.BLACK })
             val left = 360f - text.length * size / 2
@@ -343,6 +364,212 @@ class AiOnlyReadTest {
         override suspend fun recognize(bitmap: Bitmap, setting: SourceLang) =
             Result(items.map { OcrLine(it.src, it.box, false) }, SourceLang.KO)
         override suspend fun recognizeRegion(bitmap: Bitmap, lang: SourceLang?) = emptyList<OcrLine>()
+    }
+
+    @Test
+    fun `a punctuated Korean interjection qualifies for quick dialogue but a lone glyph does not`() = runBlocking {
+        val (frame, sources) = balloons(320f to "뭐?", 800f to "아")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache)
+        val ready = CompletableDeferred<Unit>()
+        val read = EarlyRead(
+            listOf(sources[0].copy(en = "What?"), sources[1].copy(en = "Ah.")),
+            before = { ready.await() },
+        ) { texts, _, send ->
+            assertEquals(listOf("뭐?"), texts)
+            send(0, "What?")
+            ready.complete(Unit)
+        }
+        val updates = mutableListOf<TranslatePipeline.PageResult>()
+        val analysis = pipeline.analyze(frame, settings)
+        assertEquals("Both short replies need detected balloons", 2, analysis.detected.size)
+        val answer = withTimeout(5_000) {
+            pipeline.translate(analysis, settings, read = read, onPartial = { updates.add(it) })
+        }
+        assertEquals("What?", updates.first().early.single().translated)
+        assertTrue(answer.early.isEmpty())
+        assertEquals(2, answer.bubbles.size)
+    }
+
+    @Test
+    fun `Gemini text lands first then each full page line replaces just its own balloon`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(320f to "잠깐기다려요", 800f to "다시돌아와요")
+        val answers = listOf(sources[0].copy(en = "Wait!"), sources[1].copy(en = "Come back!"))
+        val ready = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        var offers = 0
+        val read = EarlyRead(answers, before = { ready.await() }) { texts, lang, send ->
+            offers++
+            assertEquals(sources.map { it.src }, texts)
+            assertEquals(SourceLang.KO, lang)
+            send(8, "Stray ID.")
+            send(0, texts[0])
+            send(0, "One moment.")
+            send(0, "Duplicate.")
+            send(1, "Return.")
+            try {
+                ready.complete(Unit)
+                awaitCancellation()
+            } finally {
+                cancelled.complete(Unit)
+            }
+        }
+        val cache = TranslationCache()
+        // Recognition has already run alongside the scan. Reading again
+        // would find nothing, and would miss the chance for an early line.
+        val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
+        val ocr = CompletableDeferred<OcrEngine.Result?>(ocrFor(sources).recognize(frame, SourceLang.AUTO))
+        val updates = ArrayList<TranslatePipeline.PageResult>()
+        val result = withTimeout(5_000) {
+            pipeline.translate(
+                pipeline.analyze(frame, settings), settings, read = read, earlyOcr = ocr,
+                onPartial = { updates += it },
+            )
+        }
+        assertTrue(cancelled.isCompleted)
+        assertEquals(4, updates.size)
+        assertTrue(updates.all { it.containsFresh && it.engineLabel == "Gemini" && it.previews.isEmpty() })
+        assertTrue(updates.first().bubbles.isEmpty())
+        assertEquals(listOf("One moment."), updates.first().early.map { it.translated })
+        assertEquals(listOf("One moment.", "Return."), updates[1].early.map { it.translated })
+        assertEquals(listOf("Wait!"), updates[2].bubbles.map { it.translated })
+        assertEquals(listOf("Return."), updates[2].early.map { it.translated })
+        assertTrue(updates.last().early.isEmpty())
+        assertTrue(result.early.isEmpty())
+        assertEquals(answers.map { it.en }, result.bubbles.map { it.translated })
+        assertEquals(answers, pipeline.lastItems)
+        val again = pipeline.translate(
+            pipeline.analyze(frame, settings), settings, read = read, onPartial = { updates += it },
+        )
+        assertFalse(again.containsFresh)
+        assertEquals(answers.map { it.en }, again.bubbles.map { it.translated })
+        assertEquals(1, offers)
+        assertTrue(ai.exchanges.isEmpty())
+    }
+
+    @Test
+    fun `a local translation cannot cover early Gemini text even before the image stream opens`() = runBlocking {
+        failingAi()
+        val enabled = settings.copy(aiReasoning = AiReasoning.FAST, fastPreview = true)
+        val (frame, sources) = balloons(320f to "잠깐기다려요")
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        val last = CompletableDeferred<Unit>()
+        val preview = PreviewTranslator { _, _, send ->
+            send(0, "Local.")
+            first.complete(Unit)
+            second.await()
+            send(0, "Too late.")
+            last.complete(Unit)
+        }
+        // Exercise the real two-request coordination and item parsers. Hold
+        // the page open until both local callbacks and Gemini text have run.
+        val transport = PageReader.Transport { _, _, independent, sent, finish, delta ->
+            sent()
+            val reply = if (independent) {
+                first.await()
+                """{"bubbles":[{"id":0,"en":"One moment."}]}"""
+            } else {
+                last.await()
+                """{"items":[{"kind":"speech","box_2d":[237,386,263,614],"src":"잠깐기다려요","en":"Wait!"}]}"""
+            }
+            delta(reply)
+            finish("STOP")
+            reply
+        }
+        val reader = PageReader(enabled, null, null, transport, earlyText = true, earlyWindowMs = 10_000, staggerMs = 10_000)
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = preview)
+        val updates = ArrayList<TranslatePipeline.PageResult>()
+        withTimeout(5_000) {
+            val analysis = pipeline.analyze(frame, enabled)
+            val read = reader.start(this, frame, SourceLang.AUTO)
+            pipeline.translate(analysis, enabled, read = read, onPartial = {
+                updates += it
+                if (it.early.isNotEmpty()) second.complete(Unit)
+            })
+        }
+        assertEquals(3, updates.size)
+        assertEquals("Local.", updates.first().previews.single().translated)
+        assertEquals("One moment.", updates[1].early.single().translated)
+        assertTrue(updates.drop(1).all { it.previews.isEmpty() })
+        assertEquals("Wait!", updates.last().bubbles.single().translated)
+    }
+
+    @Test
+    fun `only fresh Gemini vision with automatic or fast reasoning can offer OCR text`() {
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
+        assertTrue(pipeline.earlyGemini(settings))
+        assertTrue(pipeline.earlyGemini(settings.copy(aiReasoning = AiReasoning.FAST)))
+        assertFalse(pipeline.earlyGemini(settings.copy(aiReasoning = AiReasoning.THOROUGH)))
+        assertFalse(pipeline.earlyGemini(settings.copy(fastGemini = false)))
+        assertFalse(pipeline.earlyGemini(settings.copy(dataSaver = true)))
+        assertFalse(pipeline.earlyGemini(settings.copy(provider = LlmProvider.OPENAI)))
+        assertFalse(pipeline.earlyGemini(settings.copy(aiVision = AiVisionMode.OFF)))
+    }
+
+    @Test
+    fun `the spare is released for non-CJK balloons and its errors never fail the image read`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(320f to "잠깐기다려요")
+        val answers = listOf(sources.first().copy(en = "Wait!"))
+        for (cjk in listOf(false, true)) {
+            val ocr = ocrFor(if (cjk) sources else listOf(sources.first().copy(src = "www.example.com")))
+            val cache = TranslationCache()
+            val pipeline = TranslatePipeline(ocr, TranslationService(cache), cache)
+            val ready = CompletableDeferred<Unit>()
+            val read = EarlyRead(answers, before = { ready.await() }) { texts, _, _ ->
+                assertEquals(if (cjk) sources.map { it.src } else emptyList(), texts)
+                ready.complete(Unit)
+                throw GeminiRateLimited("quota exceeded")
+            }
+            val result = withTimeout(5_000) {
+                pipeline.translate(
+                    pipeline.analyze(frame, settings), settings, read = read, onPartial = { assertTrue(it.early.isEmpty()) },
+                )
+            }
+            assertNull(result.failure)
+            assertEquals("Wait!", result.bubbles.single().translated)
+        }
+        assertTrue(ai.exchanges.isEmpty())
+    }
+
+    @Test
+    fun `scrolling before the image stream opens remembers no early Gemini translation`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(320f to "잠깐기다려요")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache)
+        val shown = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val read = EarlyRead(emptyList(), before = { awaitCancellation() }) { _, _, send ->
+            try {
+                send(0, "One moment.")
+                awaitCancellation()
+            } finally {
+                stopped.complete(Unit)
+            }
+        }
+        withTimeout(5_000) {
+            val pass = launch {
+                pipeline.translate(pipeline.analyze(frame, settings), settings, read = read, onPartial = {
+                    if (it.early.isNotEmpty()) shown.complete(Unit)
+                })
+            }
+            shown.await()
+            pass.cancelAndJoin()
+        }
+        assertTrue(stopped.isCompleted)
+        assertTrue(pipeline.lastItems.isEmpty())
+        val updates = ArrayList<TranslatePipeline.PageResult>()
+        pipeline.translate(
+            pipeline.analyze(frame, settings), settings,
+            read = CannedRead(listOf(sources.first().copy(en = "Wait!"))), onPartial = { updates += it },
+        )
+        assertEquals("Wait!", updates.single().bubbles.single().translated)
+        assertTrue(ai.exchanges.isEmpty())
     }
 
     @Test

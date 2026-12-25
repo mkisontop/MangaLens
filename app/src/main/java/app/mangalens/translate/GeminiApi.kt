@@ -105,6 +105,7 @@ internal object GeminiApi {
     private val missing = ConcurrentHashMap.newKeySet<String>()
 
     private val lastWarm = AtomicLong(0L)
+    private val lastTextWarm = AtomicLong(0L)
     private const val WARM_INTERVAL_MS = 60_000L
 
     /**
@@ -270,7 +271,7 @@ internal object GeminiApi {
         if (cached != null && cached.first === primary && cached.second == silenceMs) return cached.third
         val configured = primary.newBuilder().apply {
             if (silenceMs > 0) readTimeout(silenceMs, TimeUnit.MILLISECONDS)
-            if (independent) connectionPool(ConnectionPool(1, 10, TimeUnit.SECONDS))
+            if (independent) connectionPool(ConnectionPool(1, 60, TimeUnit.SECONDS))
         }.build()
         val entry = Triple(primary, silenceMs, configured)
         if (independent) spare = entry else quiet = entry
@@ -302,17 +303,30 @@ internal object GeminiApi {
      * data the radio has usually gone idle by then, and the lookup wakes it
      * while they scroll instead of the page request paying for the wake.
      */
-    fun warm(apiKey: String, model: String, afterIdle: Boolean = false) {
+    fun warm(apiKey: String, model: String, afterIdle: Boolean = false, textModel: String? = null) {
         if (LlmHttp.cleanKey(apiKey).isEmpty() || model.isBlank()) return
         val now = System.currentTimeMillis()
         val last = lastWarm.get()
         val interval = if (afterIdle) IDLE_WARM_INTERVAL_MS else WARM_INTERVAL_MS
-        if (now - last < interval || !lastWarm.compareAndSet(last, now)) return
+        if (now - last >= interval && lastWarm.compareAndSet(last, now)) {
+            lookup(client, apiKey, model)
+        }
+        // The small dialogue request uses its own socket. Warm that connection
+        // at most once a minute, without sending a page or starting a generation.
+        val lastText = lastTextWarm.get()
+        if (!textModel.isNullOrBlank() && !isMissing(textModel) && now - lastText >= WARM_INTERVAL_MS &&
+            lastTextWarm.compareAndSet(lastText, now)
+        ) {
+            lookup(clientFor(PageReader.SILENT_MS, independent = true), apiKey, textModel)
+        }
+    }
+
+    private fun lookup(http: OkHttpClient, apiKey: String, model: String) {
         runCatching {
             val request = LlmHttp.keyHeader(Request.Builder().url(base + model), "x-goog-api-key", apiKey)
                 .get()
                 .build()
-            client.newCall(request).enqueue(object : Callback {
+            http.newCall(request).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = Unit
 
                 override fun onResponse(call: Call, response: Response) {
@@ -325,7 +339,10 @@ internal object GeminiApi {
     }
 
     /** Lets the next [warm] go out at once; for tests. */
-    internal fun resetWarm() = lastWarm.set(0L)
+    internal fun resetWarm() {
+        lastWarm.set(0L)
+        lastTextWarm.set(0L)
+    }
 
     /** Forgets what was learned about models, and which are overloaded; for tests. */
     internal fun resetLearned() {

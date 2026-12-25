@@ -20,6 +20,21 @@ class SettingsTest {
         assertEquals(AppSettings().copy(fastPreview = true), settingsFromPreferences(enabled))
     }
 
+    @Test
+    fun `quick Gemini dialogue is independent of local previews and preserves an explicit opt out`() {
+        assertTrue(AppSettings().fastGemini)
+        val old = settingsFromPreferences(preferencesOf(booleanPreferencesKey("fast_preview") to false))
+        assertTrue(old.fastGemini)
+        assertFalse(old.fastPreview)
+        val slow = settingsFromPreferences(preferencesOf(booleanPreferencesKey("fast_gemini") to false))
+        assertEquals(AppSettings().copy(fastGemini = false), slow)
+        assertFalse(slow.fastPreview)
+        assertEquals("gemini-flash-latest", slow.effectiveModel())
+        assertEquals("gemini-flash-latest", old.copy(dataSaver = true).effectiveModel())
+        assertEquals("gemini-flash-latest", old.copy(aiVision = AiVisionMode.OFF).effectiveModel())
+        assertEquals("specific", old.copy(model = "specific").effectiveModel())
+    }
+
     private val providerKey = stringPreferencesKey("provider")
     private val legacyApiKey = stringPreferencesKey("api_key")
     private val legacyModelKey = stringPreferencesKey("model")
@@ -245,7 +260,7 @@ class SettingsTest {
         val expected = mapOf(
             LlmProvider.ANTHROPIC to "claude-sonnet-5",
             LlmProvider.OPENAI to "gpt-4o-mini",
-            LlmProvider.GEMINI to "gemini-flash-latest",
+            LlmProvider.GEMINI to "gemini-3.6-flash",
             LlmProvider.OPENROUTER to "anthropic/claude-sonnet-4.5",
             LlmProvider.CUSTOM to "",
         )

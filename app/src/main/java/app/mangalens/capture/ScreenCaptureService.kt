@@ -450,10 +450,11 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val settings: AppSettings,
     ) {
         lateinit var job: Deferred<TranslatePipeline.Analysis>
-        // Encoding and its network child share one cancellation boundary.
+        var image: Deferred<TranslatePipeline.PreparedRead?>? = null
+        var earlyOcr: Deferred<OcrEngine.Result?>? = null
         // The pass needs the resulting stream, not its final answer.
         var readJob: Job? = null
-        val encoded = CompletableDeferred<PendingRead?>()
+        val started = CompletableDeferred<PendingRead?>()
     }
 
     private var prepared: Prepared? = null
@@ -1333,7 +1334,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         }
     }
 
-    /** Start just the local analysis. Never encode or send on the early deadline. */
+    /** Prepare only on the device. No request or story update on this deadline. */
     private suspend fun startPrepare(pass: AppSettings) {
         if (controller?.bubbleView?.hasBubbles() == true || pendingClear != null) return
         val exclusions = controller?.overlayExclusions() ?: emptyList()
@@ -1344,8 +1345,28 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         }
         val bmp = frame.bitmap
         val p = Prepared(bmp, frame.thumb, pass)
+        if (pipeline.readsAiFirst(pass)) {
+            p.image = scope.async(Dispatchers.Default) { pipeline.prepareRead(bmp, pass) }
+            p.earlyOcr = startRecognition(bmp, pass)
+        }
         p.job = scope.async(Dispatchers.Default) { pipeline.analyze(bmp, pass, exclusions) }
         prepared = p
+    }
+
+    private fun startRecognition(bmp: Bitmap, pass: AppSettings): Deferred<OcrEngine.Result?>? {
+        if (!pipeline.earlyGemini(pass)) return null
+        return scope.async(Dispatchers.Default) { pipeline.recognizeEarly(bmp, pass) }
+    }
+
+    /**
+     * Cancelling ML Kit's await does not cancel the native reader. If it was
+     * interrupted, let Android free the bitmap once the reader drops its
+     * reference. A timer cannot make an explicit recycle safe in that case.
+     */
+    private fun canRecycleAfterOcr(job: Deferred<OcrEngine.Result?>?): Boolean {
+        if (job == null || job.isCompleted && !job.isCancelled) return true
+        job.cancel()
+        return false
     }
 
     /** Lifting a full display through the veil and shade can take a frame. */
@@ -1356,18 +1377,16 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     /** The AI-first strip read starts independently of the local job. */
     private fun startPreparedRead(p: Prepared, quietMs: Int, settled: ScanSchedule.Sample?) {
         if (p.readJob != null || !pipeline.readsAiFirst(p.settings)) return
-        works.beginPass(System.currentTimeMillis())
         p.readJob = scope.launch(Dispatchers.Default) {
+            val image = p.image?.await()
             val live = settled?.takeIf(schedule::isCurrent)
                 ?: withContext(captureDispatcher) { schedule.await(quietMs, -1) }
-            if (isActive && !readChanged(p.settings, settings) && stillOnScreen(p.thumb, live.thumb)) {
-                // startRead encodes synchronously and launches the request
-                // afterwards. If a scroll cancelled this job during encoding,
-                // the request is born cancelled too.
-                p.encoded.complete(pipeline.startRead(p.bitmap, p.settings, this))
+            if (isActive && !p.job.isCancelled && !readChanged(p.settings, settings) && stillOnScreen(p.thumb, live.thumb)) {
+                works.beginPass(System.currentTimeMillis())
+                p.started.complete(pipeline.startRead(p.bitmap, p.settings, this, image))
             }
         }.also { job ->
-            job.invokeOnCompletion { p.encoded.complete(null) }
+            job.invokeOnCompletion { p.started.complete(null) }
         }
     }
 
@@ -1389,11 +1408,14 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      */
     private fun abandon(p: Prepared) {
         p.job.cancel()
+        p.image?.cancel()
         p.readJob?.cancel()
+        if (!canRecycleAfterOcr(p.earlyOcr)) return
         scope.launch {
             // Neither cancellation nor a fixed delay proves a synchronous
-            // image encode has returned. Wait until both owners let go.
+            // image encode has returned. Wait until all owners let go.
             p.job.join()
+            p.image?.join()
             p.readJob?.join()
             retireLater(p.bitmap)
         }
@@ -1503,6 +1525,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             var adopted: Job? = null
             var bmp: Bitmap? = null
             var read: PendingRead? = null
+            var earlyOcr: Deferred<OcrEngine.Result?>? = null
             val stopAt = if (auto) maxOf(lastMotionAt, glidingAt) else SystemClock.uptimeMillis()
             val view = controller?.bubbleView
             val timings = if (settings.diagnostics) PassDraws() else null
@@ -1520,23 +1543,27 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 }
             }
             var showingPreview = false
+            var showingTemporary = false
             fun show(
                 cards: List<RenderBubble>,
                 frame: Bitmap?,
                 containsFresh: Boolean = false,
                 previews: List<RenderBubble> = emptyList(),
+                early: List<RenderBubble> = emptyList(),
             ) {
-                // Previews live only on this drawing layer. They can never
-                // replace a confirmed line or enter lastShown / scroll carry.
-                val visible = CardCarry.withPreviews(cards, previews)
-                val hasPreview = visible.size > cards.size
+                // Early Gemini lines outrank on-device drafts. Neither kind
+                // of temporary card enters lastShown or scroll carry.
+                val ai = CardCarry.withPreviews(cards, early)
+                val visible = CardCarry.withPreviews(ai, previews)
+                val hasPreview = visible.size > ai.size
+                showingTemporary = visible.size > cards.size
                 if (showingPreview != hasPreview) {
                     showingPreview = hasPreview
                     setPill(if (hasPreview) "Preview · Google Translate" else null)
                 }
                 if (timings != null) {
-                    val drafts = if (showingPreview) visible.subList(cards.size, visible.size) else emptyList()
-                    timings.stage(cards, drafts, containsFresh)
+                    val drafts = if (showingPreview) visible.subList(ai.size, visible.size) else emptyList()
+                    timings.stage(ai, drafts, containsFresh)
                     view?.onNextBubbleDrawn = if (visible.isNotEmpty() && timings.pending) onDraw else null
                 }
                 paintCards(visible, frame)
@@ -1547,9 +1574,6 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             // this pass letters the same lines itself.
             var carried: List<RenderBubble> = emptyList()
             try {
-                // A long enough break since the last translated page means the
-                // next one probably belongs to a different series.
-                works.beginPass(System.currentTimeMillis())
                 shownThumb = null
                 var ready = settled
                 if (!auto) {
@@ -1563,6 +1587,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     discardPrepared()
                     return@launch
                 }
+                // A long enough break since the last translated page means the
+                // next one probably belongs to a different series.
+                works.beginPass(System.currentTimeMillis())
                 pushBusy()
                 busy = true
                 val exclusions = controller?.overlayExclusions() ?: emptyList()
@@ -1597,7 +1624,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     startPreparedRead(taken, quietMs, ready)
                     adopted = taken.readJob
                     adoptedRead = adopted
-                    if (taken.readJob != null) taken.encoded.await() else null
+                    if (taken.readJob != null) taken.started.await() else null
                 } else null
                 if (taken != null && auto && stillOnScreen(taken.thumb, latestThumb)) {
                     // A scroll cleared the cards. Those still on screen come
@@ -1628,6 +1655,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                     if (done != null && stillOnScreen(taken.thumb, latestThumb)) {
                         bmp = taken.bitmap
                         read = encoded
+                        earlyOcr = taken.earlyOcr
                         ahead = done
                     } else {
                         // The screen moved under the reading, or it failed.
@@ -1663,6 +1691,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                         state = State.SCANNING
                         return@launch
                     }
+                    earlyOcr = startRecognition(fresh, settings)
                     withContext(Dispatchers.Default) {
                         // Manual taps, cooldowns and discarded read-aheads
                         // also get parallel image encoding and detection.
@@ -1695,7 +1724,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 // drafts or explain a pause for art clean-up.
                 var spoke = false
                 val result = withContext(Dispatchers.Default) {
-                    pipeline.translate(analysis, settings, read = passRead, onPartial = { partial ->
+                    pipeline.translate(analysis, settings, read = passRead, earlyOcr = earlyOcr, onPartial = { partial ->
                         // Previews and provider lines both paint as they land.
                         withContext(Dispatchers.Main.immediate) {
                             if (isActive && state == State.TRANSLATING) {
@@ -1706,7 +1735,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                                 lastShown = shown
                                 shownOn = bmp?.let(pipeline::signatureOf)
                                 suppressUntil = SystemClock.uptimeMillis() + 600
-                                show(shown, bmp, partial.containsFresh, partial.previews)
+                                show(shown, bmp, partial.containsFresh, partial.previews, partial.early)
                                 if (partial.note == "cleaning art…") {
                                     setPill("✨ cleaning art…")
                                     spoke = true
@@ -1723,7 +1752,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 val shown = UpgradeMerge.merge(streamed, result.bubbles)
                 lastShown = shown
                 shownOn = bmp?.let(pipeline::signatureOf)
-                suppressUntil = if (shown.isEmpty() && !showingPreview) 0L else SystemClock.uptimeMillis() + 500
+                suppressUntil = if (shown.isEmpty() && !showingTemporary) 0L else SystemClock.uptimeMillis() + 500
                 show(shown, bmp, result.containsFresh)
                 state = State.SHOWING
                 passes++
@@ -1794,7 +1823,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 // them as shown. Carried or streamed lines are what
                 // lastShown already holds.
                 if (streamed.isEmpty() && carried.isEmpty()) lastShown = emptyList()
-                if (showingPreview) {
+                if (showingTemporary) {
                     suppressUntil = SystemClock.uptimeMillis() + 500
                     paintCards(lastShown, bmp)
                 }
@@ -1828,7 +1857,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 if (adoptedRead === adopted) adoptedRead = null
                 // A veiled page stays in use for redraws and peeking. Its
                 // last owner releases it on clear or replacement.
-                bmp?.takeUnless { it === cardsPage }?.let { if (isActive) it.recycle() else retireLater(it) }
+                if (canRecycleAfterOcr(earlyOcr)) {
+                    bmp?.takeUnless { it === cardsPage }?.let { if (isActive) it.recycle() else retireLater(it) }
+                }
                 if (view != null && view.onNextBubbleDrawn === onDraw) view.onNextBubbleDrawn = null
                 if (busy) popBusy()
             }

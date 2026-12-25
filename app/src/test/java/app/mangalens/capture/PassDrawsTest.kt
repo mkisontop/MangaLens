@@ -60,4 +60,23 @@ class PassDrawsTest {
         assertEquals("preview 480ms · AI 480ms · ", times.details())
         assertFalse(times.pending)
     }
+
+    @Test
+    fun anEarlyGeminiLineWinsOverTheDraftOnlyWhenItDraws() {
+        val carried = listOf(old)
+        times.stage(carried, emptyList(), containsFresh = false)
+        val early = CardCarry.withPreviews(carried, listOf(old.copy(translated = "Stale"), ai))
+        val visible = CardCarry.withPreviews(early, listOf(preview))
+        assertEquals(listOf(old, ai), visible)
+        assertEquals(listOf(old), carried)
+
+        times.stage(early, emptyList(), containsFresh = true)
+        times.drawn(carried, 180)
+        assertTrue(times.pending)
+        times.drawn(visible, 410)
+        val final = ai.copy(translated = "Here I am!")
+        times.stage(listOf(old, final), emptyList(), containsFresh = true)
+        times.drawn(listOf(final), 1650)
+        assertEquals("AI 410ms · ", times.details())
+    }
 }

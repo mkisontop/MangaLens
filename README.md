@@ -27,8 +27,20 @@ the normal APK.
 
 **AI-only remains the default**, including after an upgrade. For a Korean
 chapter, select **Korean** so the phone can skip guessing the language.
-Keep **Reaction time** at 120 ms for the earliest automatic start. A new
-line still needs an answer from your provider.
+Keep **Reaction time** at 120 ms for the earliest automatic start.
+
+**Quick Gemini dialogue** is on by default in **Tweaks → More options**.
+With **Automatic**, Gemini 3.5 Flash-Lite translates recognized text in
+clear speech balloons while Gemini 3.6 Flash reads the page image. Both
+sets of words come from Gemini. The page reading can revise individual
+lines as it learns who is talking and sees the surrounding art. Only
+confirmed translations go into reading history.
+
+Choosing a specific model uses it for both requests. For the standard
+image read, turn off **Quick Gemini dialogue**. **Thorough** thinking,
+**Data saver** and turning off **AI Vision** also disable quick dialogue.
+Fresh translations still depend on recognition, the network and Google's
+response time.
 
 For rough English while you wait, enable **Tweaks → More options → Local
 previews**. Google Translate downloads a language pack on Wi-Fi (about
@@ -204,7 +216,7 @@ each line appears in the AI's words. The development build also offers
 
 | Provider | Speed | Setup | Notes |
 |---|---|---|---|
-| **Gemini** *(default, recommended)* | streams the first completed line | API key — **free tier** | Reads the page image itself the moment you stop scrolling, finds every piece of lettering (balloons, captions, text on the art, sound effects), and streams each line as it is translated — see *AI-first reading* below. Get a key at aistudio.google.com/apikey (the app links you there); a one-tap picker fetches Google's **live model list**, and the default, `gemini-flash-latest`, was chosen by measurement on hard pages. |
+| **Gemini** *(default, recommended)* | streams the first completed line | API key | Reads balloons, captions, text on the art and sound effects. Get a key at [Google AI Studio](https://aistudio.google.com/apikey). The model picker fetches Google's live list. See [Quick Gemini dialogue](#faster-reading-in-the-development-build) for the development defaults. |
 | **Claude, OpenAI, OpenRouter, any OpenAI-compatible endpoint** | depends on provider and model | API key (a custom endpoint may need only its URL) | The classic path: on-device OCR finds the regions and the AI translates them, streamed balloon by balloon (**AI Vision** sends the page where on-device OCR struggles). |
 
 With every provider, rolling story context, a **persistent glossary** and a
@@ -215,8 +227,10 @@ the pill says why; nothing else translates it in the AI's place.
 
 Privacy: in AI **text** mode only bubble text leaves the device; in AI
 **Vision** mode the page image goes to the provider you chose — and nowhere
-else. With Gemini, each page you stop on goes to Google as a 1280 px JPEG
-(1024 px with Data saver). The optional **AI redraw** sends only crops around
+else. With Gemini, a new page goes to Google as a 1280 px JPEG
+(1024 px with Data saver). Quick dialogue can also send recognized
+balloon text to Google with the same glossary, cast and story context.
+The optional **AI redraw** sends only crops around
 lettering drawn on detailed art to Google's image model, and is off unless
 you turn it on. Screen capture and OCR always run on-device. Each AI provider has its own API-key and
 model setting; switching providers never reuses one provider's credential with
@@ -231,14 +245,14 @@ entered again.
 
 ```
 Frame differ ──"screen went quiet" (120 ms by default)──┬──▶ Gemini reads the page image
-                                              │     (streamed; 2 racing requests,
-                                              │      the slower one cancelled)
+                                              │     (streamed as each line is ready)
                                               │            │ items, one by one:
                                               │            │ box · kind · speaker · source · English
                                               ├──▶ Scroll memory: lettering translated at an
                                               │     earlier stop found again by its own pixels
                                               │     and repainted at once
                                               └──▶ On-device OCR + balloon/panel finder
+                                                    └──▶ Gemini translates clear dialogue early
                                                           │
                                                           ▼
                                   Resolver — for each item, what a letterer would do:
@@ -259,13 +273,21 @@ Frame differ ──"screen went quiet" (120 ms by default)──┬──▶ Gem
   lettering itself — vertical Japanese, stylised
   sound effects and handwriting that OCR cannot read at all. Each line is
   painted the moment the model has written it, dialogue first in reading
-  order. On earlier hard test pages the first line took about 1.1–2.3 s
-  after the request. Provider and connection times vary.
-  The second request normally starts when the first upload finishes or
-  after one second, whichever comes first. It uses a separate connection
-  so a stalled connection cannot hold up both requests. The first usable
-  answer wins and the app cancels the other request. Data saver and recent
-  rate limits delay the second request.
+  order. Local recognition, page matching and JPEG encoding can start
+  during the settling period. Connection warm-up uses model lookups
+  without sending an image or starting a translation.
+- **Two requests can work on different parts of the job.** On fresh
+  full pages, quick dialogue can use the second connection for a small
+  text request as soon as OCR and the balloon finder agree. The image
+  request starts independently. Automatic uses a shorter prompt and
+  minimal thinking for these reads. The image model checks the whole
+  page, including lettering OCR missed.
+  If recognition is too slow or nothing qualifies, the second request
+  can still race the first on the image. When dialogue has used that
+  second request and the page stays silent for five seconds, the reader
+  can use its retry for a backup image read. Requests can count against
+  API quota even when cancelled. Data saver and recent rate limits
+  hold back the second request.
 - **Faithful by instruction, checked by experts.** The prompt carries the
   rules a panel of reviewers (Japanese manga, Korean and Chinese, lettering)
   set after critiquing live output: every line translated in full, nothing
@@ -761,7 +783,8 @@ Look for `[harness]` in the output and compare the rendered images in
 **First paint** includes layout and the first offscreen canvas draw with
 visible text. A value of `-1` means that event never happened. The timer
 starts with a decoded page and excludes screen capture, display scheduling
-and on-device ML Kit OCR.
+and on-device ML Kit OCR. Without OCR this harness times the image read
+alone. Use the **AI** measurement on your phone to include quick dialogue.
 
 ## FAQ
 

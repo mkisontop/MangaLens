@@ -699,6 +699,21 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
     )
     Helper("How long I wait after you stop scrolling. Your AI still needs time to answer.")
     Spacer(Modifier.height(16.dp))
+    if (provider == LlmProvider.GEMINI) {
+        PopToggleRow(
+            "Quick Gemini dialogue",
+            when {
+                settings.dataSaver -> "Paused while Data saver is on."
+                settings.aiReasoning == AiReasoning.THOROUGH -> "Available with Fast or Balanced thinking."
+                settings.aiVision == AiVisionMode.OFF -> "Available when Gemini reads page images."
+                drafts.model.isNotBlank() -> "Your chosen model can translate dialogue while it reads the page. Wording may change."
+                else -> "Flash-Lite translates clear dialogue while Flash reads the page. Flash can refine the wording."
+            },
+            settings.fastGemini,
+            sink::setFastGemini,
+        )
+        Spacer(Modifier.height(16.dp))
+    }
     PopToggleRow(
         "Local previews",
         "Show rough English in speech bubbles while your AI reads. Wording may change. " +
@@ -799,8 +814,7 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
 }
 
 /**
- * The model: automatic — the newest Flash, which follows Google's releases
- * with no app update — unless the reader picked one. For Gemini it is
+ * The model: automatic unless the reader picked one. For Gemini it is
  * chosen from the account's live list, never typed; other providers take
  * a model id, blank for their default.
  */
@@ -812,7 +826,7 @@ private fun ModelChoice(drafts: AiDrafts) {
     Spacer(Modifier.height(6.dp))
     if (s.provider == LlmProvider.GEMINI) {
         val pinned = drafts.model.isNotBlank()
-        Helper(if (pinned) drafts.model else "Automatic: the newest Gemini Flash. Best for almost everyone.")
+        Helper(if (pinned) drafts.model else if (s.quickPage) "Automatic uses Gemini 3.6 Flash for pages and 3.5 Flash-Lite for dialogue." else "Automatic uses the latest Gemini Flash.")
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             GeminiModelPicker(apiKey = drafts.key.trim(), onPick = drafts::editModel, modifier = Modifier.weight(1f))

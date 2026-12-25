@@ -586,6 +586,18 @@ class GeminiApiTest {
     }
 
     @Test
+    fun `quick dialogue warms the independent connection only once and sends no generation`() = runBlocking {
+        val srv = serve { ex -> ex.respond(200, "{}") }
+        repeat(3) { GeminiApi.warm("K", "gemini-main", afterIdle = true, textModel = "gemini-dialogue") }
+        withTimeout(5_000) { while (srv.exchanges.size < 2) delay(10) }
+        assertEquals(
+            listOf("/v1beta/models/gemini-dialogue", "/v1beta/models/gemini-main"),
+            srv.exchanges.map { it.target }.sorted(),
+        )
+        assertTrue(srv.exchanges.all { it.method == "GET" && it.body.isEmpty() })
+    }
+
+    @Test
     fun `warm learns that a model is gone before a page asks for it`() = runBlocking {
         serve { ex -> ex.respond(404, "{\"error\":{\"code\":404,\"message\":\"not found\"}}") }
         GeminiApi.warm("K", "gemini-gone")

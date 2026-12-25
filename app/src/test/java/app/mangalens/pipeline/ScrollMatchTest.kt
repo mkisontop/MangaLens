@@ -98,6 +98,18 @@ class ScrollMatchTest {
         assertEquals("without browser bars too", 140, ScrollMatch.of(screen(740, bars = false)).scrolledFrom(ScrollMatch.of(screen(600, bars = false))))
     }
 
+    @Test
+    fun aPartialBlockAtTheBottomKeepsEveryRowOfAnOddWidthFrame() {
+        val before = Bitmap.createBitmap(strip, 0, 600, 533, 1185)
+        val after = Bitmap.createBitmap(strip, 0, 933, 533, 1185)
+        val a = ScrollMatch.of(before)
+        val b = ScrollMatch.of(after)
+        assertEquals(333, b.scrolledFrom(a))
+        // The last row is the only one in its native pixel read.
+        Canvas(after).drawRect(0f, 1184f, 250f, 1185f, Paint().apply { color = Color.BLACK })
+        assertFalse(ScrollMatch.of(after).keeps(b, 0, 1184, 1185))
+    }
+
     /** Whether the strip has anything drawn in rows [y0] until [y1]. */
     private fun inked(y0: Int, y1: Int): Boolean {
         val row = IntArray(w)
@@ -271,6 +283,81 @@ class ScrollMatchTest {
         StoryContext.reset()
     }
 
+    private fun serve(answer: List<JSONObject> = emptyList()): FakeHttpServer {
+        fun reply(items: List<JSONObject>) = JSONObject().put(
+            "candidates",
+            JSONArray().put(
+                JSONObject()
+                    .put("content", JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", JSONObject().put("items", JSONArray(items)).toString()))))
+                    .put("finishReason", "STOP"),
+            ),
+        ).toString()
+        return FakeHttpServer { ex ->
+            ex.startEvents()
+            ex.event(reply(if (ex.body.contains("unread_rows")) emptyList() else answer))
+        }.also {
+            server = it
+            GeminiApi.base = it.base
+        }
+    }
+
+    @Test
+    fun preparationWaitsForReleaseAndTakesStoryMemoryAtThatPoint() = runBlocking {
+        val ai = serve()
+        val settings = AppSettings(provider = LlmProvider.GEMINI, apiKey = "k")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
+        val frame = screen(600)
+        StoryContext.remember("Abandoned work")
+        val prepared = checkNotNull(pipeline.prepareRead(frame, settings))
+        assertNull(pipeline.signatureOf(frame))
+        assertTrue(ai.exchanges.isEmpty())
+        StoryContext.reset()
+        StoryContext.remember("Current work")
+        checkNotNull(pipeline.startRead(frame, settings, this, prepared)).collect(null)
+        assertTrue(pipeline.signatureOf(frame) === prepared.match)
+        val body = ai.exchanges.first().body
+        assertTrue(body.contains("Current work"))
+        assertFalse(body.contains("Abandoned work"))
+    }
+
+    @Test
+    fun releaseNeverUsesAnImagePreparedForADifferentPageOrSettings() = runBlocking {
+        val ai = serve()
+        val settings = AppSettings(provider = LlmProvider.GEMINI, apiKey = "k", sourceLang = SourceLang.KO)
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
+        val frame = screen(600)
+        val prepared = checkNotNull(pipeline.prepareRead(frame, settings))
+        assertNull(pipeline.startRead(frame, settings.copy(apiKey = ""), this, prepared))
+        assertTrue(ai.exchanges.isEmpty())
+        val next = screen(933)
+        checkNotNull(pipeline.startRead(next, settings, this, prepared)).collect(null)
+        assertEquals(333, pipeline.signatureOf(next)?.scrolledFrom(prepared.match))
+        checkNotNull(pipeline.startRead(frame, settings.copy(sourceLang = SourceLang.JA), this, prepared)).collect(null)
+        assertTrue(pipeline.signatureOf(frame) !== prepared.match)
+        val parts = JSONObject(ai.exchanges.last().body).getJSONArray("contents").getJSONObject(0).getJSONArray("parts")
+        assertEquals("Japanese", JSONObject(parts.getJSONObject(2).getString("text")).getString("expected_source_language"))
+    }
+
+    @Test
+    fun forgettingThePreviousSeriesInvalidatesAPreparedNudge() = runBlocking {
+        serve()
+        val settings = AppSettings(provider = LlmProvider.GEMINI, apiKey = "k")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
+        val first = screen(600, bars = false)
+        val read = pipeline.startRead(first, settings, this)
+        pipeline.translate(pipeline.analyze(first, settings), settings, read = read)
+        val next = screen(640, bars = false)
+        val plan = checkNotNull(pipeline.prepareRead(next, settings))
+        assertNotNull(plan.previous)
+        pipeline.forgetRecent()
+        val fresh = checkNotNull(pipeline.startRead(next, settings, this, plan))
+        assertFalse(fresh is StripRead)
+        assertEquals(emptyList<PageItem>(), fresh.collect(null))
+    }
+
     /**
      * Reads [page] at one stop, then at two nudges of 40 rows, each under
      * the 48 (4% of the screen) a request is worth and together over it.
@@ -280,27 +367,15 @@ class ScrollMatchTest {
      * nothing.
      */
     private fun nudgedTwice(page: Bitmap, answer: List<JSONObject>): Pair<List<TranslatePipeline.PageResult>, Int?> = runBlocking {
-        fun reply(items: List<JSONObject>) = JSONObject().put(
-            "candidates",
-            JSONArray().put(
-                JSONObject()
-                    .put("content", JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", JSONObject().put("items", JSONArray(items)).toString()))))
-                    .put("finishReason", "STOP"),
-            ),
-        ).toString()
-        val ai = FakeHttpServer { ex ->
-            ex.startEvents()
-            ex.event(reply(if (ex.body.contains("unread_rows")) emptyList() else answer))
-        }.also {
-            server = it
-            GeminiApi.base = it.base
-        }
+        val ai = serve(answer)
         val settings = AppSettings(provider = LlmProvider.GEMINI, apiKey = "k", diagnostics = true)
         val cache = TranslationCache()
         val pipeline = TranslatePipeline(NoOcr(), TranslationService(cache), cache)
         suspend fun stop(top: Int) = coroutineScope {
             val frame = screen(top, bars = false, page = page)
-            val read = pipeline.startRead(frame, settings, this)
+            val prepared = checkNotNull(pipeline.prepareRead(frame, settings))
+            val read = pipeline.startRead(frame, settings, this, prepared)
+            assertTrue(pipeline.signatureOf(frame) === prepared.match)
             pipeline.translate(pipeline.analyze(frame, settings), settings, read = read)
         }
         val results = listOf(stop(600), stop(640))

@@ -61,6 +61,8 @@ data class AppSettings(
     val aiVision: AiVisionMode = AiVisionMode.AUTO,
     val aiReasoning: AiReasoning = AiReasoning.BALANCED,
     val dataSaver: Boolean = false,
+    /** Use Gemini's second page request for recognized dialogue when available. */
+    val fastGemini: Boolean = true,
     /** Show temporary, on-device English while waiting for the configured provider. */
     val fastPreview: Boolean = false,
     /**
@@ -105,10 +107,14 @@ data class AppSettings(
     /** Whether auto-scroll slows down for big balloons and hurries through empty gaps. */
     val smartScroll: Boolean = true,
 ) {
+    /** Keep explicit pins, single-upload reads and Thorough on their existing settings. */
+    val quickPage: Boolean get() = provider == LlmProvider.GEMINI && fastGemini &&
+        aiVision != AiVisionMode.OFF && !dataSaver && aiReasoning != AiReasoning.THOROUGH
+
     fun effectiveModel(): String = if (model.isNotBlank()) model else when (provider) {
         LlmProvider.ANTHROPIC -> "claude-sonnet-5"
         LlmProvider.OPENAI -> "gpt-4o-mini"
-        LlmProvider.GEMINI -> "gemini-flash-latest"
+        LlmProvider.GEMINI -> if (quickPage) "gemini-3.6-flash" else "gemini-flash-latest"
         LlmProvider.OPENROUTER -> "anthropic/claude-sonnet-4.5"
         LlmProvider.CUSTOM -> ""
     }
@@ -140,6 +146,7 @@ private object Keys {
     val AI_VISION = stringPreferencesKey("ai_vision")
     val AI_REASONING = stringPreferencesKey("ai_reasoning")
     val DATA_SAVER = booleanPreferencesKey("data_saver")
+    val FAST_GEMINI = booleanPreferencesKey("fast_gemini")
     val FAST_PREVIEW = booleanPreferencesKey("fast_preview")
     val AI_CLEANUP = booleanPreferencesKey("ai_cleanup")
     val DIAGNOSTICS = booleanPreferencesKey("diagnostics")
@@ -299,6 +306,7 @@ internal fun settingsFromPreferences(p: Preferences, credentials: Preferences = 
         aiVision = enumOr(p[Keys.AI_VISION], d.aiVision),
         aiReasoning = enumOr(p[Keys.AI_REASONING], d.aiReasoning),
         dataSaver = p[Keys.DATA_SAVER] ?: d.dataSaver,
+        fastGemini = p[Keys.FAST_GEMINI] ?: d.fastGemini,
         fastPreview = p[Keys.FAST_PREVIEW] ?: d.fastPreview,
         aiCleanup = p[Keys.AI_CLEANUP] ?: d.aiCleanup,
         diagnostics = p[Keys.DIAGNOSTICS] ?: d.diagnostics,
@@ -353,6 +361,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAiVision(v: AiVisionMode) = context.settingsStore.edit { it[Keys.AI_VISION] = v.name }
     suspend fun setAiReasoning(v: AiReasoning) = context.settingsStore.edit { it[Keys.AI_REASONING] = v.name }
     suspend fun setDataSaver(v: Boolean) = context.settingsStore.edit { it[Keys.DATA_SAVER] = v }
+    suspend fun setFastGemini(v: Boolean) = context.settingsStore.edit { it[Keys.FAST_GEMINI] = v }
     suspend fun setFastPreview(v: Boolean) = context.settingsStore.edit { it[Keys.FAST_PREVIEW] = v }
     suspend fun setAiCleanup(v: Boolean) = context.settingsStore.edit { it[Keys.AI_CLEANUP] = v }
     suspend fun setDiagnostics(v: Boolean) = context.settingsStore.edit { it[Keys.DIAGNOSTICS] = v }

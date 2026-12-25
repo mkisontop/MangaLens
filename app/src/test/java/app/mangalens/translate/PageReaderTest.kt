@@ -16,7 +16,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -145,7 +147,294 @@ class PageReaderTest {
         staggerMs: Long = 10_000,
         uploadGraceMs: Long = 10_000,
         retryMs: Long = 10_000,
-    ) = PageReader(s, null, null, transport, race, hedgeMs, staggerMs, uploadGraceMs, retryMs)
+        earlyText: Boolean = false,
+        earlyWindowMs: Long = 10_000,
+        earlyHedgeMs: Long = 10_000,
+    ) = PageReader(
+        s, null, null, transport, race, hedgeMs, staggerMs, uploadGraceMs, retryMs,
+        earlyText, earlyWindowMs, earlyHedgeMs,
+    )
+
+    // ---- early text from confirmed balloons ----
+
+    @Test
+    fun `located balloons stream by ID in the duplicate slot without winning or teaching the page`() = runBlocking {
+        StoryContext.remember("I'm back.", "Rin")
+        val painted = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, _, delta ->
+            if (call == 0) {
+                painted.await()
+                streamOut(reply(hello), delta)
+            } else {
+                // Invalid indices, echoes and duplicates must never leak to a different balloon.
+                streamOut(
+                    """{"bubbles":[{"id":-1,"en":"No."},{"id":1.5,"en":"No."},{"id":"0","en":"No."},
+                    {"id":2,"en":"No."},{"id":0,"text":"안녕하세요"},{"id":1,"text":"Bye!"},
+                    {"id":1,"en":"Twice!"},{"id":0,"en":"Hey\nthere!"},{"id":0,"en":"unfinished""",
+                    delta, size = 1,
+                )
+                awaitCancellation()
+            }
+        }
+        val auto = settings.copy(model = "")
+        val read = reader(transport, s = auto, earlyText = true).start(this, page(), SourceLang.AUTO)
+        val lines = mutableListOf<Pair<Int, String>>()
+        withTimeout(5000) {
+            read.translateEarly(listOf("안녕하세요", "잘 가"), SourceLang.KO) { id, en ->
+                assertTrue(read.isActive)
+                assertEquals(null, read.firstItemMs)
+                lines += id to en
+                if (lines.size == 2) painted.complete(Unit)
+            }
+            assertEquals(listOf("Hello."), read.collect().map { it.en })
+        }
+        assertEquals(listOf(1 to "Bye!", 0 to "Hey there!"), lines)
+        assertEquals(listOf("Rin: I'm back.", "Kaito: Hello."), StoryContext.snapshot())
+        assertEquals(listOf(auto.effectiveModel(), "gemini-3.5-flash-lite"), transport.calls.map { it.first })
+        assertEquals(listOf(false, true), transport.requests.map { it.second })
+        assertEquals(1, transport.cancelled.get())
+        assertTrue(read.summary, read.summary.contains("2 requests"))
+        assertTrue(read.summary, read.summary.contains("text gemini-3.5-flash-lite"))
+        val body = transport.calls[1].second
+        val config = body.getJSONObject("generationConfig")
+        assertEquals("minimal", config.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        val schema = config.getJSONObject("responseSchema").getJSONObject("properties")
+        assertEquals("en", schema.getJSONObject("bubbles").getJSONObject("items").getJSONArray("required").getString(1))
+        val parts = body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts")
+        assertEquals(2, parts.length())
+        assertTrue(JSONObject(parts.getJSONObject(0).getString("text")).has("glossary"))
+        val input = JSONObject(parts.getJSONObject(1).getString("text"))
+        assertEquals("Korean", input.getString("expected_source_language"))
+        assertEquals("Rin: I'm back.", input.getJSONArray("story_so_far").getString(0))
+        assertEquals("잘 가", input.getJSONArray("bubbles").getJSONObject(1).getString("text"))
+    }
+
+    @Test
+    fun `a pinned model and reasoning also apply to early text and the offer is one shot`() = runBlocking {
+        val done = CompletableDeferred<Unit>()
+        val pinned = settings.copy(model = "gemini-2.5-flash", aiReasoning = AiReasoning.BALANCED)
+        val transport = FakeTransport { call, _, _ ->
+            if (call == 0) {
+                done.await()
+                reply(hello)
+            } else {
+                """{"bubbles":[{"id":0,"en":"Hey!"}],"new_terms":[{"src":"a","en":"b"}]}"""
+            }
+        }
+        val read = reader(transport, s = pinned, earlyText = true).start(this, page(), SourceLang.JA)
+        val lines = mutableListOf<String>()
+        withTimeout(5000) {
+            repeat(2) { read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, en -> lines += en } }
+            done.complete(Unit)
+            assertEquals("Hello.", read.collect().single().en)
+        }
+        assertEquals(listOf("Hey!"), lines)
+        assertEquals(listOf(pinned.model, pinned.model), transport.calls.map { it.first })
+        val generation = transport.calls[1].second.getJSONObject("generationConfig")
+        assertEquals(512, generation.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+    }
+
+    @Test
+    fun `declined late and disabled offers release the ordinary duplicate`() = runBlocking {
+        suspend fun check(
+            s: AppSettings = settings, enabled: Boolean = true, strip: Boolean = false,
+            texts: List<String>? = listOf("こんにちは"),
+        ) {
+            val transport = FakeTransport { call, _, _ ->
+                if (call == 0) awaitCancellation()
+                reply(hello)
+            }
+            val window = if (texts == null) 25L else 10_000L
+            val reader = reader(transport, s = s, earlyText = enabled, earlyWindowMs = window)
+            val read = reader.start(this, page(), SourceLang.JA, if (strip) intArrayOf(100, 800) else null)
+            withTimeout(5000) {
+                if (texts != null) read.translateEarly(texts, SourceLang.JA) { _, _ -> fail() }
+                assertEquals("Hello.", read.collect().single().en)
+                read.translateEarly(listOf("遅い"), SourceLang.JA) { _, _ -> fail() }
+            }
+            assertEquals(2, transport.calls.size)
+            assertSame(transport.requests[0].first, transport.requests[1].first)
+        }
+        check(texts = emptyList())
+        check(texts = null)
+        check(enabled = false)
+        check(strip = true)
+        check(settings.copy(fastGemini = false))
+        check(settings.copy(aiReasoning = AiReasoning.THOROUGH))
+    }
+
+    @Test
+    fun `early text never consumes a data saver or single request hedge`() = runBlocking {
+        for (saver in listOf(false, true)) {
+            val transport = FakeTransport { _, _, _ ->
+                delay(60)
+                reply(hello)
+            }
+            val read = reader(
+                transport, race = if (saver) 2 else 1, s = settings.copy(dataSaver = saver), earlyText = true,
+            ).start(this, page(), SourceLang.JA)
+            withTimeout(5000) {
+                read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() }
+                assertEquals(1, read.collect().size)
+            }
+            assertEquals(1, transport.calls.size)
+        }
+    }
+
+    @Test
+    fun `a stalled page after early text gets the reserved full page retry`() = runBlocking {
+        val transport = FakeTransport { call, _, delta ->
+            when (call) {
+                0 -> awaitCancellation()
+                1 -> streamOut("""{"bubbles":[{"id":0,"en":"Hey!"}]}""", delta)
+                else -> streamOut(reply(hello), delta)
+            }
+        }
+        val read = reader(transport, earlyText = true, earlyHedgeMs = 150).start(this, page(), SourceLang.JA)
+        withTimeout(5000) {
+            read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> }
+            assertEquals("Hello.", read.collect().single().en)
+        }
+        assertEquals(3, transport.calls.size)
+        assertSame(transport.requests[0].first, transport.requests[2].first)
+        assertTrue(transport.requests[2].second)
+        assertEquals(1, transport.cancelled.get())
+    }
+
+    @Test
+    fun `OCR can beat a stalled upload and the safety hedge spends the only retry`() = runBlocking {
+        val hedge = CompletableDeferred<Unit>()
+        val transport = FakeTransport(uploadMs = { if (it == 0) -1 else 0 }) { call, _, delta ->
+            when (call) {
+                0 -> {
+                    hedge.await()
+                    throw IOException("stalled upload")
+                }
+                1 -> streamOut("""{"bubbles":[{"id":0,"en":"Hey!"}]}""", delta)
+                else -> {
+                    hedge.complete(Unit)
+                    throw IOException("no network")
+                }
+            }
+        }
+        val read = reader(transport, earlyText = true, earlyHedgeMs = 180, retryMs = 1)
+            .start(this, page(), SourceLang.JA)
+        val lines = mutableListOf<String>()
+        withTimeout(5000) {
+            read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, en -> lines += en }
+            try {
+                read.collect()
+                fail("a text answer cannot win a failed image read")
+            } catch (_: IOException) {
+                // Both full page requests failed.
+            }
+        }
+        assertEquals(listOf("Hey!"), lines)
+        assertEquals(3, transport.calls.size)
+        assertSame(transport.requests[0].first, transport.requests[2].first)
+        assertTrue(StoryContext.snapshot().isEmpty())
+    }
+
+    @Test
+    fun `a primary 503 after early text still goes straight to the full page stand-in`() = runBlocking {
+        val wentOut = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, _, _ ->
+            when (call) {
+                0 -> {
+                    wentOut.await()
+                    throw GeminiHttpException(503, "busy")
+                }
+                1 -> {
+                    wentOut.complete(Unit)
+                    awaitCancellation()
+                }
+                else -> reply(hello)
+            }
+        }
+        val read = reader(transport, earlyText = true).start(this, page(), SourceLang.JA)
+        withTimeout(5000) {
+            read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() }
+            assertEquals("Hello.", read.collect().single().en)
+        }
+        assertEquals(listOf(settings.model, settings.model, "gemini-3.6-flash"), transport.calls.map { it.first })
+        assertTrue(transport.calls.last().second.toString().contains("inlineData"))
+        assertEquals(1, transport.cancelled.get())
+    }
+
+    @Test
+    fun `a primary rate limit stops active early text and is never retried`() = runBlocking {
+        val sent = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, _, _ ->
+            if (call == 0) {
+                sent.await()
+                throw GeminiRateLimited("quota")
+            }
+            sent.complete(Unit)
+            awaitCancellation()
+        }
+        val read = reader(transport, earlyText = true, retryMs = 1).start(this, page(), SourceLang.JA)
+        withTimeout(5000) {
+            read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() }
+            try {
+                read.collect()
+                fail("expected a rate limit")
+            } catch (e: GeminiRateLimited) {
+                assertEquals(429, e.code)
+            }
+        }
+        assertEquals(2, transport.calls.size)
+        assertEquals(1, transport.cancelled.get())
+    }
+
+    @Test
+    fun `rate limited early text suppresses the delayed hedge and further races`() = runBlocking {
+        val done = CompletableDeferred<Unit>()
+        val transport = FakeTransport { call, _, _ ->
+            if (call == 1) throw GeminiRateLimited("quota")
+            done.await()
+            delay(60)
+            reply(hello)
+        }
+        val reader = reader(transport, earlyText = true, earlyHedgeMs = 150)
+        withTimeout(5000) {
+            val read = reader.start(this, page(), SourceLang.JA)
+            read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() }
+            delay(200)
+            done.complete(Unit)
+            assertEquals("Hello.", read.collect().single().en)
+            val next = reader.start(this, page(), SourceLang.JA)
+            next.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() }
+            assertEquals("Hello.", next.collect().single().en)
+        }
+        assertEquals(3, transport.calls.size)
+    }
+
+    @Test
+    fun `leaving the text collector aborts its socket only and scrolling aborts both`() = runBlocking {
+        for (scroll in listOf(false, true)) withTimeout(5000) {
+            val sent = CompletableDeferred<Unit>()
+            val done = CompletableDeferred<Unit>()
+            val transport = FakeTransport { call, _, _ ->
+                if (call == 1) {
+                    sent.complete(Unit)
+                    awaitCancellation()
+                }
+                done.await()
+                reply(hello)
+            }
+            val read = reader(transport, earlyText = true).start(this, page(), SourceLang.JA)
+            val collector = launch { read.translateEarly(listOf("こんにちは"), SourceLang.JA) { _, _ -> fail() } }
+            sent.await()
+            if (scroll) read.cancel() else collector.cancelAndJoin()
+            while (transport.cancelled.get() != (if (scroll) 2 else 1)) delay(5)
+            if (!scroll) {
+                assertTrue(read.isActive)
+                done.complete(Unit)
+                assertEquals("Hello.", read.collect().single().en)
+            }
+            assertEquals(2, transport.calls.size)
+        }
+    }
 
     // ---- streaming and parsing ----
 
@@ -419,7 +708,7 @@ class PageReaderTest {
             assertFalse(read.cutOff)
             assertEquals(2, server.exchanges.size)
             assertEquals(1, server.exchanges.map { it.body }.distinct().size)
-            assertTrue(server.exchanges.all { it.target.contains("gemini-flash-latest:streamGenerateContent") })
+            assertTrue(server.exchanges.all { it.target.contains("gemini-3.6-flash:streamGenerateContent") })
         } finally {
             server.close()
             GeminiApi.base = GeminiApi.BASE
@@ -834,7 +1123,7 @@ class PageReaderTest {
     fun `the fallback model failing too is the read's failure`() = runBlocking {
         val transport = FakeTransport { _, model, _ -> throw GeminiModelMissing(model, 404, "not found") }
         try {
-            reader(transport, s = settings.copy(model = "")).read(page(), SourceLang.JA)
+            reader(transport, s = settings.copy(model = "", fastGemini = false)).read(page(), SourceLang.JA)
             fail()
         } catch (e: GeminiModelMissing) {
             assertTrue(transport.calls.all { it.first == GeminiApi.FALLBACK_MODEL })
@@ -955,6 +1244,24 @@ class PageReaderTest {
     }
 
     // ---- the request ----
+
+    @Test
+    fun `automatic quick vision uses minimal thinking and keeps pins and quality controls intact`() = runBlocking {
+        val transport = FakeTransport { _, _, onDelta -> streamOut(reply(hello), onDelta) }
+        val auto = settings.copy(model = "")
+        val variants = listOf(auto, auto.copy(fastGemini = false), auto.copy(aiReasoning = AiReasoning.THOROUGH), settings)
+        variants.forEach { reader(transport, race = 1, s = it).read(page(), SourceLang.KO) }
+        val calls = transport.calls
+        assertEquals(listOf("gemini-3.6-flash", "gemini-flash-latest", "gemini-flash-latest", settings.model), calls.map { it.first })
+        val prompts = calls.map { it.second.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text") }
+        val levels = calls.map { it.second.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel") }
+        assertEquals(listOf("minimal", "low", "high", "low"), levels)
+        assertTrue(prompts.first().length * 2 < prompts.last().length)
+        assertEquals(1, prompts.drop(1).distinct().size)
+        for (field in listOf("src", "en", "box_2d", "glossary", "characters", "story_so_far")) {
+            assertTrue(prompts.first().contains(field))
+        }
+    }
 
     @Test
     fun `the request is stable-first with a lean schema and the page as a JPEG`() = runBlocking {

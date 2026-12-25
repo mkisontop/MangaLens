@@ -19,6 +19,8 @@ import app.mangalens.settings.AiVisionMode
 import app.mangalens.settings.AppSettings
 import app.mangalens.settings.SourceLang
 import app.mangalens.translate.CastBook
+import app.mangalens.translate.EarlyLines
+import app.mangalens.translate.GeminiApi
 import app.mangalens.translate.GlossaryStore
 import app.mangalens.translate.JunkFilter
 import app.mangalens.translate.ItemKind
@@ -33,10 +35,12 @@ import app.mangalens.translate.TranslationService
 import app.mangalens.translate.VisionLlmEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -99,6 +103,8 @@ class TranslatePipeline(
         val containsFresh: Boolean = true,
         /** Temporary on-device lettering. Always empty in the final answer. */
         val previews: List<RenderBubble> = emptyList(),
+        /** Gemini's translation of OCR text while its full-page reading is still arriving. */
+        val early: List<RenderBubble> = emptyList(),
     )
 
     /**
@@ -204,11 +210,42 @@ class TranslatePipeline(
      * read AI-first. The page is encoded before this returns; the caller
      * owns cancelling the read if the frame is abandoned.
      */
-    fun startRead(bitmap: Bitmap, settings: AppSettings, scope: CoroutineScope): PendingRead? {
+    fun startRead(bitmap: Bitmap, settings: AppSettings, scope: CoroutineScope): PendingRead? =
+        startRead(bitmap, settings, scope, null)
+
+    internal class PreparedRead(
+        val frame: WeakReference<Bitmap>,
+        val settings: AppSettings,
+        val previous: Seen?,
+        val match: ScrollMatch,
+        val page: PageReader.Prepared,
+    )
+
+    /** Local work only. A tentative stop must not update scroll or story memory. */
+    internal fun prepareRead(bitmap: Bitmap, settings: AppSettings): PreparedRead? {
         if (!readsAiFirst(settings)) return null
         return runCatching {
-            val reader = PageReader(settings, glossary, cast)
-            stripRead(reader, bitmap, settings, scope) ?: reader.start(scope, bitmap, settings.sourceLang)
+            val reader = PageReader(settings, glossary, cast, earlyText = earlyGemini(settings))
+            val previous = seen
+            val match = ScrollMatch.of(bitmap)
+            val page = previous?.let { stripRead(reader, bitmap, settings, match, it) }
+                ?: reader.prepare(bitmap, settings.sourceLang)
+            PreparedRead(WeakReference(bitmap), settings, previous, match, page)
+        }.getOrNull()
+    }
+
+    internal fun startRead(
+        bitmap: Bitmap,
+        settings: AppSettings,
+        scope: CoroutineScope,
+        prepared: PreparedRead?,
+    ): PendingRead? {
+        // A session reset can invalidate the strip while the JPEG is encoding.
+        val plan = prepared?.takeIf { it.frame.get() === bitmap && it.settings == settings && it.previous === seen }
+            ?: prepareRead(bitmap, settings) ?: return null
+        return runCatching {
+            lastMatch = plan.frame to plan.match
+            plan.page.start(scope)
         }.getOrNull()
     }
 
@@ -217,14 +254,18 @@ class TranslatePipeline(
      * is read as the strip it revealed ([StripRead]); null when this frame
      * has to be read whole — a new page, a long scroll, nothing read yet.
      */
-    private fun stripRead(reader: PageReader, bitmap: Bitmap, settings: AppSettings, scope: CoroutineScope): StripRead? {
-        val match = ScrollMatch.of(bitmap)
-        lastMatch = WeakReference(bitmap) to match
-        val last = seen ?: return null
-        val d = match.scrolledFrom(last.match) ?: return earlierPage(match)
+    private fun stripRead(
+        reader: PageReader,
+        bitmap: Bitmap,
+        settings: AppSettings,
+        match: ScrollMatch,
+        last: Seen,
+    ): PageReader.Prepared? {
+        val d = match.scrolledFrom(last.match)
+            ?: return earlierPage(match)?.let { replay -> PageReader.Prepared { replay } }
         val h = bitmap.height
         val revealed = kotlin.math.abs(d)
-        if (revealed < h * NOTHING_NEW) return StripRead(null, Rect(), d, last, match)
+        if (revealed < h * NOTHING_NEW) return PageReader.Prepared { StripRead(null, Rect(), d, last, match) }
         val margin = (h * STRIP_MARGIN).toInt()
         // However tall, the strip is read as a strip: told the rows it newly
         // shows, the model reads a tall strip's new lines first all the same,
@@ -253,11 +294,11 @@ class TranslatePipeline(
         val crop = Bitmap.createBitmap(bitmap, strip.left, strip.top, strip.width(), strip.height())
         // The reader encodes the strip before it returns; the crop is not needed after.
         val inner = try {
-            reader.start(scope, crop, settings.sourceLang, unread)
+            reader.prepare(crop, settings.sourceLang, unread)
         } finally {
             if (crop !== bitmap) crop.recycle()
         }
-        return StripRead(inner, strip, d, last, match)
+        return PageReader.Prepared { scope -> StripRead(inner.start(scope), strip, d, last, match) }
     }
 
     /** [strip]'s rows read again whole, the margin's lines included, as the strip read before it. */
@@ -299,7 +340,8 @@ class TranslatePipeline(
      */
     fun warm(settings: AppSettings, afterIdle: Boolean = false) {
         if (readsAiFirst(settings)) {
-            app.mangalens.translate.GeminiApi.warm(settings.apiKey, settings.effectiveModel(), afterIdle)
+            val textModel = if (settings.quickPage) settings.model.ifBlank { EarlyLines.AUTO_MODEL } else null
+            GeminiApi.warm(settings.apiKey, settings.effectiveModel(), afterIdle, textModel)
         }
     }
 
@@ -348,20 +390,29 @@ class TranslatePipeline(
         assemble(bitmap, settings, exclusions, scan, firstPass, rereads, useVision, pending = false)
     }
 
-    /**
-     * [analysis] with the on-device OCR a read AI-first put off, as it
-     * would have been had none been. OCR that fails reads nothing: it only
-     * backs the model up, and never fails a read the model made.
-     */
-    internal suspend fun withOcr(analysis: Analysis, settings: AppSettings): Analysis {
-        if (!analysis.ocrPending) return analysis
-        val firstPass = try {
-            ocr.recognize(analysis.bitmap, settings.sourceLang)
+    internal fun earlyGemini(settings: AppSettings): Boolean = settings.quickPage && readsAiFirst(settings)
+
+    /** Run alongside the balloon finder. No text leaves the device until replay has been ruled out. */
+    internal suspend fun recognizeEarly(bitmap: Bitmap, settings: AppSettings): OcrEngine.Result? =
+        if (earlyGemini(settings)) supportingOcr(bitmap, settings) else null
+
+    /** OCR only backs the model up, and never fails a read the model made. */
+    private suspend fun supportingOcr(bitmap: Bitmap, settings: AppSettings): OcrEngine.Result =
+        try {
+            ocr.recognize(bitmap, settings.sourceLang)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             OcrEngine.Result(emptyList(), settings.sourceLang)
         }
+
+    internal suspend fun withOcr(
+        analysis: Analysis,
+        settings: AppSettings,
+        earlyOcr: Deferred<OcrEngine.Result?>? = null,
+    ): Analysis {
+        if (!analysis.ocrPending) return analysis
+        val firstPass = earlyOcr?.await() ?: supportingOcr(analysis.bitmap, settings)
         return assemble(analysis.bitmap, settings, analysis.exclusions, analysis.scan, firstPass, emptyList(), analysis.useVision, pending = false)
     }
 
@@ -408,7 +459,7 @@ class TranslatePipeline(
         // at all, whether it survived into a region, and whether the translator
         // answered for it.
         val diag = if (!settings.diagnostics) null else
-            (if (pending) "ocr after" else "ocr ${firstPass.lines.size}+${rereads.size}") +
+            (if (pending) "parallel OCR" else "ocr ${firstPass.lines.size}+${rereads.size}") +
                 " · balloons ${balloons.size} · panels ${scan.panels.size} · regions ${bubbles.size}"
 
         return Analysis(
@@ -480,12 +531,14 @@ class TranslatePipeline(
      *
      * @param read the AI read of this very frame, when [startRead] began it
      *   ahead of analysis; otherwise one is started here if needed.
+     * @param earlyOcr recognition already started on this same frame alongside analysis.
      */
     suspend fun translate(
         analysis: Analysis,
         settings: AppSettings,
         onPartial: (suspend (PageResult) -> Unit)? = null,
         read: PendingRead? = null,
+        earlyOcr: Deferred<OcrEngine.Result?>? = null,
     ): PageResult = coroutineScope {
         val aiFirst = readsAiFirst(settings) && analysis.useVision
         val previews = if (settings.fastPreview && preview != null && onPartial != null) {
@@ -500,7 +553,7 @@ class TranslatePipeline(
         }
         val raw = try {
             if (aiFirst) {
-                readPath(analysis, settings, wrapped, read, previews)
+                readPath(analysis, settings, wrapped, read, previews, earlyOcr)
             } else {
                 read?.cancel()
                 dispatch(analysis, settings, wrapped, previews)
@@ -663,9 +716,9 @@ class TranslatePipeline(
      * One page read AI-first, painted as it streams.
      *
      * The order things reach the screen is the whole point: lettering
-     * remembered from an earlier stop repaints at once; the model's lines
-     * then land one by one in reading order, each lettered once, in the
-     * words it keeps. Where lettering sits on detailed art, an image
+     * remembered from an earlier stop repaints at once. Gemini can translate
+     * confirmed dialogue from OCR before the first image result. Each page
+     * answer replaces the early words it covers. On detailed art, an image
      * model's redraw of that art replaces the local reconstruction when it
      * arrives — same English, same place, cleaner ground under it.
      */
@@ -675,11 +728,13 @@ class TranslatePipeline(
         onPartial: (suspend (PageResult) -> Unit)?,
         pending: PendingRead?,
         previews: PagePreviews?,
+        earlyOcr: Deferred<OcrEngine.Result?>?,
     ): PageResult = coroutineScope {
         val bitmap = analysis.bitmap
         val bubbles = analysis.bubbles
         val lang = analysis.ocr.lang
-        val reader = PageReader(settings, glossary, cast)
+        val tryEarly = onPartial != null && pending !is StripRead && earlyGemini(settings)
+        val reader = PageReader(settings, glossary, cast, earlyText = tryEarly)
         val started = System.nanoTime()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000
         val resolver = ReadResolver(
@@ -709,9 +764,9 @@ class TranslatePipeline(
             return@coroutineScope PageResult(resolver.resolve(cached), reader.label, null, diag = "cached", containsFresh = false)
         }
         var read = pending ?: reader.start(this, bitmap, lang)
-        // Let OCR work alongside the pixel search through earlier pages.
-        // A verified cache hit above still needs no OCR at all.
-        val lines = async(Dispatchers.Default) { withOcr(analysis, settings) }
+        // Reuse recognition prepared alongside the scan when available. A
+        // verified replay never waits on OCR or spends the spare request.
+        val lines = async(Dispatchers.Default) { withOcr(analysis, settings, earlyOcr) }
 
         val streamed = ArrayList<PageItem>()
         var firstAt = -1L
@@ -746,11 +801,21 @@ class TranslatePipeline(
         // read would put a half-balloon's English over the whole line.
         fun lettered(items: List<PageItem>): List<PageItem> = keep(fresh(items))
 
+        // The text response is only shown on this frame. Keep it separate
+        // from the image stream, which alone feeds recall and page replay.
+        val early = ArrayList<RenderBubble>()
+        var image = PageResult(emptyList(), reader.label, null, containsFresh = false)
+        suspend fun publish(page: PageResult) {
+            image = page
+            early.removeAll { page.covers(it.box) }
+            onPartial?.invoke(if (early.isEmpty()) page else page.copy(early = early.toList(), containsFresh = true))
+        }
+
         suspend fun paint() {
-            val emit = onPartial ?: return
+            if (onPartial == null) return
             val added = fresh(streamed)
             val shown = resolver.resolve(keep(added), added)
-            if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
+            if (shown.isNotEmpty()) publish(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
         }
 
         // A strip read counts on memory for the rest of the screen; when
@@ -787,10 +852,36 @@ class TranslatePipeline(
             lined
         }
 
+        // Only a whole-page read can lend its spare request. Never wait for
+        // recognition here: if the image gets there first, it paints as usual.
+        val earlyJob = if (!tryEarly) null else launch(Dispatchers.Default) {
+            val lined = anchored.await()
+            if (!read.isActive || read.firstItemMs != null) return@launch
+            try {
+                earlyLetters(read, lined, remembered) { card ->
+                    painting.withLock {
+                        currentCoroutineContext().ensureActive()
+                        if (read.isActive && streamed.isEmpty() && read.firstItemMs == null && !image.covers(card.box) &&
+                            early.none { overlapping(it.box, card.box) }
+                        ) {
+                            early.add(card)
+                            publish(image)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Losing the spare must leave the page read undisturbed.
+                currentCoroutineContext().ensureActive()
+            }
+        }
+
         var failure: Exception? = null
         val items: List<PageItem>? = try {
             read.collect { item ->
-                if (firstAt < 0) firstAt = elapsed()
+                if (firstAt < 0) {
+                    firstAt = elapsed()
+                    earlyJob?.cancel()
+                }
                 painting.withLock {
                     streamed.add(item)
                     paint()
@@ -807,6 +898,8 @@ class TranslatePipeline(
         } catch (e: Exception) {
             failure = e
             null
+        } finally {
+            earlyJob?.cancelAndJoin()
         }
 
         val lined = anchored.await()
@@ -823,12 +916,12 @@ class TranslatePipeline(
             val text = try {
                 aiTextTranslate(
                     PageArtwork(bitmap, lined.detected), lined.bubbles, lined.ocr.lang, settings,
-                    onProgress = onPartial?.let { emit ->
+                    onProgress = onPartial?.let {
                         { cards, hasNew ->
                             streamedText = cards
                             freshText = hasNew
                             val shown = UpgradeMerge.merge(cards, partialShown)
-                            if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = hasNew || freshImage))
+                            if (shown.isNotEmpty()) publish(PageResult(shown, reader.label, null, containsFresh = hasNew || freshImage))
                         }
                     },
                 )
@@ -854,11 +947,11 @@ class TranslatePipeline(
         // and cards for lettering the eraser could not find under its box.
         val gap = gapItems(
             lined.bubbles, lined.detected, answered + remembered, lined.ocr.lang, settings,
-            onProgress = onPartial?.let { emit ->
+            onProgress = onPartial?.let {
                 { filled, hasNew ->
                     val itemsSoFar = answered + filled
                     val shown = resolver.resolve(keep(itemsSoFar), if (hasNew) itemsSoFar else answered)
-                    if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
+                    if (shown.isNotEmpty()) publish(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
                 }
             },
         )
@@ -903,7 +996,7 @@ class TranslatePipeline(
                 .take(AiCleaner.MAX_REGIONS)
         }
         if (targets.isNotEmpty()) {
-            onPartial?.invoke(PageResult(rendered, reader.label, "cleaning art…", containsFresh = containsFresh))
+            publish(PageResult(rendered, reader.label, "cleaning art…", containsFresh = containsFresh))
             val cleaned = withTimeoutOrNull(CLEANUP_TIMEOUT_MS) {
                 withContext(Dispatchers.IO) { AiCleaner(settings).cleanRegions(bitmap, targets.map { it.second.rect }) }
             }
@@ -1354,6 +1447,57 @@ class TranslatePipeline(
     }
 
     /**
+     * Only send complete, unclaimed dialogue balloons. The page scanner and
+     * OCR must agree on their location, and the same ink check used to clean
+     * a balloon must accept it. Empty input releases the spare for vision.
+     */
+    private suspend fun earlyLetters(
+        read: PendingRead,
+        lined: Analysis,
+        remembered: List<PageItem>,
+        onCard: suspend (RenderBubble) -> Unit,
+    ) {
+        val artwork = PageArtwork(lined.bitmap, lined.detected)
+        val candidates = lined.bubbles.filter { b ->
+            currentCoroutineContext().ensureActive()
+            val cjk = Script.cjkCount(b.text)
+            // A complete reply can be a single syllable ("뭐?", "え!").
+            // Bare isolated glyphs and numbers remain too easy to confuse with marks in the art.
+            val interjection = cjk == 1 && b.text.any { it in "?!！？…" } &&
+                b.text.all { Script.isHangul(it) || Script.isKana(it) || it in "?!！？…." || it.isWhitespace() }
+            if (b.kind != BubbleKind.DIALOGUE || (cjk < 2 && !interjection) ||
+                cjk * 2 < b.text.count { it.isLetter() }
+            ) return@filter false
+            val balloon = balloonFor(b.box, lined.detected) ?: return@filter false
+            val box = balloon.box
+            if (balloon.partial || containedShare(b.box, box) < 0.8f ||
+                box.left <= 0 || box.right >= lined.bitmap.width ||
+                box.top < lined.ignoreTop || box.bottom > lined.bitmap.height - lined.ignoreBottom ||
+                lined.exclusions.any { Rect.intersects(it, box) } || remembered.any { overlapping(it.box, box) }
+            ) return@filter false
+            // When the grouper joined several fragments, b.box is the
+            // entire balloon. Check the lettering itself in that case too.
+            val lines = lined.anchorLines.map { it.box }.filter { containedShare(it, box) >= 0.8f }
+            if (lines.isEmpty() || !BalloonTrust.holdsOnly(lined.bitmap, balloon, lines)) return@filter false
+            artwork.checked[b.box] = balloon
+            true
+        }
+        if (!read.isActive || read.firstItemMs != null) return
+        read.translateEarly(candidates.map { it.text }, lined.ocr.lang) { index, en ->
+            currentCoroutineContext().ensureActive()
+            val b = candidates.getOrNull(index) ?: return@translateEarly
+            val text = JunkFilter.accept(b.text, en) ?: return@translateEarly
+            val card = artwork.renderBubble(b.box, text, b.text, b.vertical, b.kind)
+            val balloon = card.balloon ?: return@translateEarly
+            onCard(card.copy(box = Rect(balloon.box)))
+        }
+    }
+
+    private fun PageResult.covers(box: Rect): Boolean =
+        bubbles.any { overlapping(box, it.balloon?.box ?: it.box) } ||
+            early.any { overlapping(box, it.box) }
+
+    /**
      * Optional first look at dialogue while the provider is working.
      * Keep a separate set of cards, never PageItems: previews cannot get
      * into the AI's cache, scroll memory, gap detection or final answer.
@@ -1369,13 +1513,9 @@ class TranslatePipeline(
         private var ai = PageResult(emptyList(), "", null, containsFresh = false)
         private var job: Job? = null
 
-        private fun covered(box: Rect): Boolean = ai.bubbles.any {
-            overlapping(box, it.balloon?.box ?: it.box)
-        }
-
         suspend fun show(page: PageResult) = drawing.withLock {
             ai = page
-            cards.removeAll { covered(it.box) }
+            cards.removeAll { ai.covers(it.box) }
             emit(page.copy(previews = cards.toList()))
         }
 
@@ -1388,7 +1528,7 @@ class TranslatePipeline(
                         lined.detected.any { !it.partial && containedShare(b.box, it.box) > 0.8f } &&
                         (textCache == null || !translation.fullyCached(textCache, lang, listOf(b.text)))
                 }
-                val waiting = drawing.withLock { candidates.filterNot { covered(it.box) } }
+                val waiting = drawing.withLock { candidates.filterNot { ai.covers(it.box) } }
                 if (waiting.isEmpty()) return@launch
                 val artwork = PageArtwork(lined.bitmap, lined.detected)
                 try {
@@ -1401,7 +1541,7 @@ class TranslatePipeline(
                         drawing.withLock {
                             // A model reply can land during translation. It
                             // always wins, even with a slightly different box.
-                            if (!covered(balloon.box) && cards.none { it.balloon === balloon }) {
+                            if (!ai.covers(balloon.box) && cards.none { it.balloon === balloon }) {
                                 cards.add(card.copy(box = Rect(balloon.box)))
                                 emit(ai.copy(previews = cards.toList()))
                             }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Quick Gemini dialogue** is on by default. With Automatic, Gemini 3.5 Flash-Lite translates clear speech balloons while Gemini 3.6 Flash reads the page. Both translations come from Gemini. The page reading can revise individual lines. Choose a specific model to use it for both, or turn off Quick Gemini dialogue in **Tweaks → More options**.
+- The reader can prepare the JPEG, look for a matching page and recognize text in parallel as the screen settles. A fresh page still waits for confirmed stillness before sending anything to Gemini.
 - Gemini's two page requests use independent connections. A stalled connection can no longer block both attempts. The app finishes a completed stream without waiting for the server to disconnect.
 - OCR and page matching can run together. Lines appear as soon as their positions are confirmed, including when a stream pauses. Follow-up translations also appear as they arrive.
 - New text draws at full opacity. The reader does less work copying frames, matching earlier pages and checking motion.

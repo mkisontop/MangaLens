@@ -49,14 +49,14 @@ internal class ScrollMatch private constructor(
             }
             return if (n < MIN_ROWS / step.coerceAtLeast(1) || n == 0) 0f else hit.toFloat() / n
         }
-        val offsets = (-reach..reach step COARSE_STEP).toList()
-        val coarse = FloatArray(offsets.size) { share(offsets[it], COARSE_ROWS) }
+        fun offset(i: Int) = i * COARSE_STEP - reach
+        val coarse = FloatArray(2 * reach / COARSE_STEP + 1) { share(offset(it), COARSE_ROWS) }
         var best = 0
         var bestShare = -1f
-        for (i in offsets.indices) {
+        for (i in coarse.indices) {
             if (coarse[i] > bestShare) {
                 bestShare = coarse[i]
-                best = offsets[i]
+                best = offset(i)
             }
         }
         // To the pixel, around the coarse answer.
@@ -71,8 +71,8 @@ internal class ScrollMatch private constructor(
         }
         if (exactShare < MIN_MATCH) return null
         // Decisive: no other offset explains the frame nearly as well.
-        for (i in offsets.indices) {
-            if (abs(offsets[i] - exact) > COARSE_STEP * 2 && coarse[i] > exactShare * RIVAL) return null
+        for (i in coarse.indices) {
+            if (abs(offset(i) - exact) > COARSE_STEP * 2 && coarse[i] > exactShare * RIVAL) return null
         }
         return exact
     }
@@ -159,22 +159,27 @@ internal class ScrollMatch private constructor(
             val h = bitmap.height
             val bands = IntArray(h * BANDS)
             val step = (w / SAMPLES_ACROSS).coerceAtLeast(1)
-            val row = IntArray(w)
-            val sums = IntArray(BANDS)
-            val counts = IntArray(BANDS)
+            // Amortize the native bitmap calls without copying the entire screen.
+            val rows = minOf(32, h)
+            val block = IntArray(w * rows)
+            // Exclusive upper bound of each band, equivalent to x * BANDS / w.
+            val ends = IntArray(BANDS) { ((it + 1) * w + BANDS - 1) / BANDS }
             for (y in 0 until h) {
-                bitmap.getPixels(row, 0, w, 0, y, w, 1)
-                sums.fill(0)
-                counts.fill(0)
+                val row = y % rows
+                if (row == 0) bitmap.getPixels(block, 0, w, 0, y, w, minOf(rows, h - y))
+                val offset = row * w
                 var x = 0
-                while (x < w) {
-                    val p = row[x]
-                    val b = x * BANDS / w
-                    sums[b] += ((p shr 16 and 0xFF) * 299 + (p shr 8 and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
-                    counts[b]++
-                    x += step
+                for (b in 0 until BANDS) {
+                    var sum = 0
+                    var count = 0
+                    while (x < ends[b]) {
+                        val p = block[offset + x]
+                        sum += ((p shr 16 and 0xFF) * 299 + (p shr 8 and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                        count++
+                        x += step
+                    }
+                    bands[y * BANDS + b] = if (count == 0) 0 else sum / count
                 }
-                for (b in 0 until BANDS) bands[y * BANDS + b] = if (counts[b] == 0) 0 else sums[b] / counts[b]
             }
             val drawn = BooleanArray(h)
             for (y in 0 until h) {
