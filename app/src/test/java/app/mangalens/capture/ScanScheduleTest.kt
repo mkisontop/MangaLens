@@ -253,6 +253,14 @@ class ScanScheduleTest {
     }
 
     @Test
+    fun `switching off a pinned model invalidates previous wording but UI changes do not`() {
+        val pinned = AppSettings(model = "gemini-flash-lite-latest")
+        assertTrue(ScreenCaptureService.readerChanged(pinned, pinned.copy(model = "")))
+        assertTrue(ScreenCaptureService.readerChanged(pinned, pinned.copy(sourceLang = app.mangalens.settings.SourceLang.KO)))
+        assertFalse(ScreenCaptureService.readerChanged(pinned, pinned.copy(textScale = 1.4f, darkGaps = true)))
+    }
+
+    @Test
     fun `only compatible settings can share a read`() {
         val saved = AppSettings()
         assertTrue(ScreenCaptureService.readChanged(saved, saved.copy(apiKey = "other")))

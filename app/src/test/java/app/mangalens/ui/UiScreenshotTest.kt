@@ -53,7 +53,7 @@ import org.robolectric.shadows.ShadowDialog
  *
  * Most renders run with reduced motion, which is also what makes them
  * deterministic; the two sound-effect renders run with motion on and a
- * hand-driven clock to catch the effect mid-pop.
+ * hand-driven clock to capture screen transitions.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -226,7 +226,7 @@ class UiScreenshotTest {
         compose.onNodeWithContentDescription("Make the English solid", substring = true).assertDoesNotExist()
         compose.onNodeWithText("All set, let's read!").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
-        compose.onNodeWithText("How big I letter the English on the page.").performScrollTo()
+        compose.onNodeWithText("Preview of your lettering size.").performScrollTo()
         compose.onNodeWithText("Solid lettering", substring = true).assertDoesNotExist()
     }
 
@@ -300,6 +300,21 @@ class UiScreenshotTest {
     }
 
     @Test
+    fun `13b picking a language`() {
+        home(HomeUiState(keyed, overlayGranted = true, browserName = "Brave"))
+        compose.onNodeWithText("Page language").performScrollTo().performClick()
+        both("13b-languages")
+    }
+
+    @Test
+    fun `13c the model choice is next to the provider`() {
+        val pinned = keyed.copy(model = "gemini-flash-lite-latest")
+        home(HomeUiState(pinned, overlayGranted = true, browserName = "Brave", versionName = "2.2.0"))
+        compose.onNodeWithText("Translator").performScrollTo().performClick()
+        both("13c-model")
+    }
+
+    @Test
     fun `14 tweaks`() {
         home(HomeUiState(keyed.copy(sourceLang = SourceLang.KO), overlayGranted = true, browserName = "Brave"))
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
@@ -323,7 +338,7 @@ class UiScreenshotTest {
         home(
             HomeUiState(
                 AppSettings(provider = LlmProvider.CUSTOM), overlayGranted = true, browserName = "Brave",
-                versionName = "1.0.0",
+                versionName = "2.2.0",
             )
         )
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
@@ -331,7 +346,7 @@ class UiScreenshotTest {
         compose.onNodeWithText("Custom AI · no server URL yet").performScrollTo()
         compose.onNodeWithText("Test it").assertDoesNotExist()
         // Down to the footer, which the tall renders cannot reach.
-        compose.onNodeWithText("MangaLens 1.0.0", substring = true).performScrollTo()
+        compose.onNodeWithText("MangaLens 2.2.0", substring = true).performScrollTo()
         both("14c-tweaks-custom-no-url")
     }
 
@@ -358,12 +373,12 @@ class UiScreenshotTest {
         home(HomeUiState(keyed, overlayGranted = true, ghostsOffered = true, browserName = "Brave"))
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
         compose.onNodeWithText("No ghosts").performScrollTo()
-        compose.onNodeWithText("Nothing of the original shows under my English.", substring = true).assertExists()
+        compose.onNodeWithText("Hide the original lettering by dimming the page slightly.", substring = true).assertExists()
         both("14g-tweaks-no-ghosts")
         // Switched off, it says what that costs.
         ui = ui.copy(settings = keyed.copy(noGhosts = false))
         compose.waitForIdle()
-        compose.onNodeWithText("Full brightness, but the original shows faintly under my English.").performScrollTo()
+        compose.onNodeWithText("Keep full brightness. Original lettering may show through.").performScrollTo()
         both("14h-tweaks-ghosts-allowed")
     }
 
@@ -371,7 +386,7 @@ class UiScreenshotTest {
     fun `14i where Android draws the overlay as painted there is no ghost to hide`() {
         home(HomeUiState(keyed, overlayGranted = true, ghostsOffered = false, browserName = "Brave"))
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
-        compose.onNodeWithText("How big I letter the English on the page.").performScrollTo()
+        compose.onNodeWithText("Preview of your lettering size.").performScrollTo()
         compose.onNodeWithText("No ghosts").assertDoesNotExist()
     }
 
@@ -380,11 +395,11 @@ class UiScreenshotTest {
         home(HomeUiState(keyed.copy(autoScrollButton = false), overlayGranted = true, autoScrollOn = true, browserName = "Brave"))
         compose.onNodeWithContentDescription("Tweaks:", substring = true).performScrollTo().performClick()
         // There is no ▼ to tap: the overlay shows it only while the setting is on.
-        compose.onNodeWithText("Long-press the $MARK bubble → Auto-scroll the page, in any app.").performScrollTo()
-        compose.onNodeWithText("Tap ▼", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Hold the $MARK and choose Scroll to start.").performScrollTo()
+        compose.onNodeWithText("Tap the double arrow", substring = true).assertDoesNotExist()
         ui = ui.copy(settings = keyed)
         compose.waitForIdle()
-        compose.onNodeWithText("Tap ▼ beside the $MARK bubble and I scroll the page for you, in any app.").performScrollTo()
+        compose.onNodeWithText("Tap the double arrow beside the $MARK to start scrolling.").performScrollTo()
     }
 
     @Test
@@ -408,7 +423,7 @@ class UiScreenshotTest {
                 }
             }
         }
-        val tweaks = "The defaults are good. Most people never need more than this."
+        val tweaks = "Tweaks"
         requests = 1
         compose.onNodeWithText(tweaks).assertExists()
         compose.onNodeWithContentDescription("Close tweaks").performClick()
@@ -437,7 +452,7 @@ class UiScreenshotTest {
     @Test
     fun `15 celebration, dark`() = celebration(true)
 
-    /** "All set" with motion on: KA-POW! pops while Fuki and the burst spring in. */
+    /** Returning to the reader from setup with motion enabled. */
     private fun celebration(isDark: Boolean) {
         dark = isDark
         home(HomeUiState(AppSettings(), overlayGranted = true, browserName = "Brave"), reduced = false)
@@ -456,13 +471,13 @@ class UiScreenshotTest {
     }
 
     @Test
-    fun `16 GO, light`() = boop(false)
+    fun `16 start reading, light`() = startReading(false)
 
     @Test
-    fun `16 GO, dark`() = boop(true)
+    fun `16 start reading, dark`() = startReading(true)
 
-    /** The edge into running with motion on: BOOP!, speed lines drawing out, the word swapping. */
-    private fun boop(isDark: Boolean) {
+    /** The transition into the active session with system animations enabled. */
+    private fun startReading(isDark: Boolean) {
         dark = isDark
         home(HomeUiState(keyed, overlayGranted = true, browserName = "Brave"), reduced = false)
         compose.mainClock.autoAdvance = false
@@ -470,7 +485,7 @@ class UiScreenshotTest {
         ui = ui.copy(running = true)
         Snapshot.sendApplyNotifications()
         compose.mainClock.advanceTimeBy(260)
-        capture("16-boop-" + if (isDark) "dark" else "light")
+        capture("16-start-" + if (isDark) "dark" else "light")
     }
 
     @Test
@@ -489,7 +504,7 @@ class UiScreenshotTest {
 
     companion object {
         const val LETTERED = "It's okay. I'll protect you."
-        val UPDATE = UpdateChecker.Update(version = "0.12.0", url = "https://example.com/MangaLens.apk")
+        val UPDATE = UpdateChecker.Update(version = "2.2.0", url = "https://example.com/MangaLens.apk")
     }
 }
 
@@ -521,7 +536,7 @@ class TweaksScreenshotTest {
                     val hi = remember { SayHi(scope) { UiScreenshotTest.LETTERED }.also { it.phase = phase } }
                     val drafts = rememberAiDrafts(settings, NoSink)
                     HomeContent(
-                        HomeUiState(settings, overlayGranted = true, browserName = "Brave", versionName = "1.0.0"),
+                        HomeUiState(settings, overlayGranted = true, browserName = "Brave", versionName = "2.2.0"),
                         drafts, hi, NoSink, HomeActions(),
                     )
                 }

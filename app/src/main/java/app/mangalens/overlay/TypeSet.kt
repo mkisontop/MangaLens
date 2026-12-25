@@ -139,10 +139,9 @@ object TypeSet {
      * one compound fits makes every other line unreadable. Words that fit
      * are left alone, so a caller can apply this blindly once shrinking has
      * run out. A word's own hyphens are the preferred cut points; otherwise
-     * the word is cut into the fewest balanced pieces. Balanced pieces of the
-     * fewest count each take about half the width or more, so two of them do
-     * not fit one line together — a breaker cannot rejoin them into
-     * "Donau- dampf" mid-line. A word no cut can bring under [maxWidth] comes
+     * the word is cut into the fewest balanced pieces. Some rows
+     * are wider than the target used for cutting. [joinPieces] removes the
+     * unused cut points on those rows. A word no cut can bring under [maxWidth] comes
      * back as close as its cuts allow; the caller shrinks the type for it.
      *
      * Short words and names are set whole ([MIN_HYPHENATED], [isName])
@@ -164,6 +163,33 @@ object TypeSet {
             }
         }
         return out.toString()
+    }
+
+    /**
+     * A round balloon's middle row can fit two pieces together even though
+     * its top cannot. Keep the hyphen only at an actual line boundary or
+     * where the author wrote one. Only the winning layout needs this pass.
+     */
+    fun joinPieces(original: String, lines: List<String>): List<String> {
+        if (lines.none { "- " in it }) return lines
+        val source = original.trim().replace(WS, " ")
+        var pos = 0
+        return lines.map { line ->
+            buildString {
+                for (piece in line.split(' ')) {
+                    if (source.getOrNull(pos) == ' ') {
+                        if (isNotEmpty()) append(' ')
+                        pos++
+                    } else if (endsWith('-') && source.getOrNull(pos - 1) != '-') {
+                        deleteCharAt(lastIndex)
+                    }
+                    append(piece)
+                    // An added hyphen has no corresponding source character.
+                    pos += piece.length
+                    if (piece.endsWith('-') && source.getOrNull(pos - 1) != '-') pos--
+                }
+            }
+        }
     }
 
     /**

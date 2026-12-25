@@ -26,7 +26,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
 
 /**
- * Setup's first step, "Allow it ↗", on phones whose Settings answer the
+ * Setup's first step, "Open display settings", on phones whose Settings answer the
  * overlay switch differently: the page for MangaLens, only the plain list,
  * or nothing at all, as on Android Go.
  */
@@ -67,22 +67,22 @@ class MainActivityTest {
         )
     }
 
-    /** Opens the app on setup, overlay not yet allowed, and taps "Allow it ↗". */
-    private fun tapAllowIt() {
+    /** Opens the app on setup, overlay not yet allowed, and taps "Open display settings". */
+    private fun tapOpenDisplaySettings() {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         // As a phone does, and Robolectric does not by default: an intent
         // nothing answers throws instead of opening.
         shadowOf(app).checkActivities(true)
         // The settings store answers a moment later; the screen shows nothing till then.
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Allow it ↗").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Allow it ↗").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Open display settings").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Open display settings").performScrollTo().performClick()
     }
 
     @Test
     fun `the overlay switch opens on MangaLens's own page`() {
         settingsAnswers(forMangaLens)
         settingsAnswers(plainList)
-        tapAllowIt()
+        tapOpenDisplaySettings()
         assertEquals(forMangaLens.data, shadowOf(app).nextStartedActivity.data)
         assertEquals("Find MangaLens and switch on “Display over other apps”, then come back.", ShadowToast.getTextOfLatestToast())
     }
@@ -90,7 +90,7 @@ class MainActivityTest {
     @Test
     fun `where Settings has only the plain list, that opens`() {
         settingsAnswers(plainList)
-        tapAllowIt()
+        tapOpenDisplaySettings()
         val opened = shadowOf(app).nextStartedActivity
         assertEquals(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, opened.action)
         assertNull(opened.data)
@@ -99,7 +99,7 @@ class MainActivityTest {
 
     @Test
     fun `where there is no overlay switch at all, it says so instead of crashing`() {
-        tapAllowIt()
+        tapOpenDisplaySettings()
         assertNull(shadowOf(app).nextStartedActivity)
         assertEquals(
             "This phone doesn’t let apps draw over other apps, so MangaLens can’t letter here.",

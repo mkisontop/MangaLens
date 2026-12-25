@@ -1254,7 +1254,7 @@ class BubbleOverlayView(context: Context) : View(context) {
                     }
                     if (fit != null) {
                         val (lines, topRow) = fit.first
-                        val candidate = blockOf(lines, tp, spacing)
+                        val candidate = blockOf(TypeSet.joinPieces(text, lines), tp, spacing)
                         layout = candidate
                         textX = box.left + shape.centerX * cellW - candidate.width / 2f
                         val blockCenterRow = topRow + lines.size * (fit.second / cellH) / 2f
@@ -1284,7 +1284,7 @@ class BubbleOverlayView(context: Context) : View(context) {
                 while (size >= BALLOON_MIN_TYPE_SIZE) {
                     tp.textSize = dp(size)
                     val words = TypeSet.hyphenate(text, measure, roomW)
-                    val lines = TypeSet.breakLines(words, measure, roomW)
+                    val lines = TypeSet.joinPieces(text, TypeSet.breakLines(words, measure, roomW))
                     val widest = widestLine(lines, tp)
                     val candidate = if (widest <= roomW) blockOf(lines, tp, spacing, widest + 2f) else null
                     if (candidate != null && candidate.height <= roomH) {
@@ -1307,7 +1307,7 @@ class BubbleOverlayView(context: Context) : View(context) {
                 tp.textSize = dp(size)
                 val last = size <= BALLOON_MIN_TYPE_SIZE
                 val words = if (last) TypeSet.hyphenate(text, measure, maxTextW, eager = true) else text
-                val lines = TypeSet.breakLines(words, measure, maxTextW)
+                val lines = TypeSet.joinPieces(text, TypeSet.breakLines(words, measure, maxTextW))
                 val widest = widestLine(lines, tp)
                 if (widest <= maxTextW || last) {
                     // A long number or other unhyphenatable run can extend
@@ -1774,7 +1774,7 @@ class BubbleOverlayView(context: Context) : View(context) {
                 }
                 if (!tried) {
                     val block = linesWithin(words, measure, bd, lineH)
-                    if (block != null && !block.stranded) return block.lines
+                    if (block != null && !block.stranded) return TypeSet.joinPieces(text, block.lines)
                     if (block != null && stranded == null) {
                         stranded = block
                         strandedSize = size
@@ -1783,7 +1783,7 @@ class BubbleOverlayView(context: Context) : View(context) {
                 val kept = stranded
                 if (kept != null && size * SHRINK < strandedSize * STRANDED_SHRINK) {
                     tp.textSize = strandedSize
-                    return kept.lines
+                    return TypeSet.joinPieces(text, kept.lines)
                 }
                 val bottom = if (pass == 0) hyphenFloor else floor
                 if (size <= bottom) break
@@ -1792,12 +1792,13 @@ class BubbleOverlayView(context: Context) : View(context) {
         }
         stranded?.let {
             tp.textSize = strandedSize
-            return it.lines
+            return TypeSet.joinPieces(text, it.lines)
         }
         tp.textSize = floor
         val lineH = (tp.descent() - tp.ascent()) * spacing
         val widest = budget(floor, lineH).widest
-        return TypeSet.breakLines(TypeSet.hyphenate(text, measure, widest, eager = true), measure, widest)
+        val words = TypeSet.hyphenate(text, measure, widest, eager = true)
+        return TypeSet.joinPieces(text, TypeSet.breakLines(words, measure, widest))
     }
 
     /** Lines for a block, and whether one of them is a stranded scrap. */

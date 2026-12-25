@@ -2,7 +2,6 @@ package app.mangalens.overlay
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.os.Looper
 import android.view.View
 import java.time.Duration
@@ -15,7 +14,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** The button actually draws its states: a yellow disc when live, a dark one when paused. */
+/** The button actually draws its states: an indigo cat button when live and a sleeping cat when paused. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -36,19 +35,26 @@ class FloatingButtonDrawTest {
         return bmp
     }
 
-    /** A point inside the disc, below the glyph. */
-    private fun discPixel(bmp: Bitmap): Int = bmp.getPixel(bmp.width / 2, (bmp.height * 0.72f).toInt())
-
-    @Test
-    fun `live is a yellow disc`() {
-        val c = discPixel(render { })
-        assertTrue("r=${Color.red(c)} g=${Color.green(c)} b=${Color.blue(c)}", Color.red(c) > 200 && Color.green(c) > 170 && Color.blue(c) < 90)
+    private fun Bitmap.countColor(color: Int): Int {
+        val pixels = IntArray(width * height)
+        getPixels(pixels, 0, width, 0, 0, width, height)
+        return pixels.count { it == color }
     }
 
     @Test
-    fun `paused is a dark disc`() {
-        val c = discPixel(render { setPaused(true) })
-        assertTrue("r=${Color.red(c)} g=${Color.green(c)} b=${Color.blue(c)}", Color.red(c) < 80 && Color.green(c) < 80 && Color.blue(c) < 80)
+    fun `live shows the cream cat on indigo`() {
+        val live = render { }
+        assertTrue(live.countColor(FloatingButtonView.LIVE_FILL) > live.width * live.height / 10)
+        assertTrue(live.countColor(FloatingButtonView.LIVE_GLYPH) > live.width * live.height / 10)
+    }
+
+    @Test
+    fun `paused shows the sleeping cat and hides the manual bolt`() {
+        val paused = render { setPaused(true) }
+        assertTrue(paused.countColor(FloatingButtonView.PAUSED_FILL) > paused.width * paused.height / 10)
+        assertTrue(paused.countColor(FloatingButtonView.PAUSED_GLYPH) > paused.width * paused.height / 10)
+        assertTrue(paused.sameAs(render { setManual(true); setPaused(true) }))
+        assertTrue(!render { }.sameAs(render { setManual(true) }))
     }
 
     @Test
@@ -67,13 +73,7 @@ class FloatingButtonDrawTest {
                 setPaused(paused)
                 setBusy(true)
             }
-            // The ring runs just inside the view's edge; some red must show there.
-            var red = 0
-            for (x in 0 until bmp.width) for (y in 0 until bmp.height) {
-                val c = bmp.getPixel(x, y)
-                if (Color.alpha(c) > 200 && Color.red(c) > 180 && Color.green(c) < 90 && Color.blue(c) < 90) red++
-            }
-            assertTrue("red ring pixels: $red", red > 50)
+            assertTrue("coral activity arc", bmp.countColor(0xFFFF7659.toInt()) > 50)
         }
     }
 }

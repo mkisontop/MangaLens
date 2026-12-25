@@ -12,6 +12,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.view.allViews
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -202,6 +205,38 @@ class OverlayControllerTest {
         LetteringHost.disconnect(host)
         idle()
         assertEquals(c.overlayExclusions(), c.bubbleView.keepClear)
+    }
+
+    @Test
+    fun `short screens scroll to every command and each dismisses before acting`() {
+        val events = mutableListOf<String>()
+        val listener = object : OverlayController.Listener by NoListener {
+            override fun onTranslateNow() { events += "page" }
+            override fun onTogglePause() { events += "pause" }
+            override fun onPeek() { events += "peek" }
+            override fun onToggleAutoScroll() { events += "scroll" }
+            override fun onToggleMode() { events += "mode" }
+            override fun onToggleDarkGaps() { events += "gaps" }
+            override fun onNewSeries() { events += "series" }
+            override fun onOpenSettings() { events += "settings" }
+            override fun onStopRequested() { events += "stop" }
+        }
+        val panel = OverlayController.buildQuickMenu(context, listener) { events += "dismiss" }
+        val density = context.resources.displayMetrics.density
+        fun bound(dp: Int) = View.MeasureSpec.makeMeasureSpec((dp * density).toInt(), View.MeasureSpec.AT_MOST)
+        panel.measure(bound(320), bound(238))
+        panel.layout(0, 0, panel.measuredWidth, panel.measuredHeight)
+        assertTrue(panel.measuredHeight <= 238 * density)
+        val scroll = panel.getChildAt(0) as ScrollView
+        assertTrue(scroll.canScrollVertically(1))
+        val commands = panel.allViews.filterIsInstance<TextView>().toList()
+        assertEquals(9, commands.size)
+        commands.forEach {
+            assertTrue(it.height >= 48 * density)
+            assertTrue(it.performClick())
+        }
+        val expected = listOf("page", "pause", "peek", "scroll", "mode", "gaps", "series", "settings", "stop")
+        assertEquals(expected.flatMap { listOf("dismiss", it) }, events)
     }
 
     @Test

@@ -1,5 +1,6 @@
 package app.mangalens.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,9 +23,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
@@ -32,8 +31,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.mangalens.pipeline.AiFailure
 import app.mangalens.gaps.ShadeLevel
+import app.mangalens.pipeline.AiFailure
 import app.mangalens.settings.AiReasoning
 import app.mangalens.settings.AiVisionMode
 import app.mangalens.settings.AppSettings
@@ -305,15 +304,15 @@ internal class SayHi(
  */
 @Composable
 internal fun SayHiResult(phase: SayHi.Phase, onRetry: () -> Unit, modifier: Modifier = Modifier) {
-    val pop = LocalPop.current
+    val palette = LocalPalette.current
     Column(modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }) {
         when (phase) {
             SayHi.Phase.Idle -> Unit
             SayHi.Phase.Running -> {
                 Spacer(Modifier.height(12.dp))
-                SpeechBalloon(pop.surface, tail = Tail.Top, tailAt = 0.2f) {
+                SpeechBalloon(palette.surface, tail = Tail.Top) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Trying your key on a line", style = MaterialTheme.typography.bodyLarge, color = pop.ink)
+                        Text("Trying your key on a line", style = MaterialTheme.typography.bodyLarge, color = palette.ink)
                         Spacer(Modifier.width(10.dp))
                         WaitingDots(Modifier.padding(top = 6.dp))
                     }
@@ -322,19 +321,19 @@ internal fun SayHiResult(phase: SayHi.Phase, onRetry: () -> Unit, modifier: Modi
             is SayHi.Phase.Ok -> {
                 Spacer(Modifier.height(12.dp))
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SpeechBalloon(pop.surface, tail = Tail.Start, tailAt = 0.35f) {
-                        Text(SAMPLE, fontFamily = FontFamily.Default, fontSize = 18.sp, lineHeight = 24.sp, color = pop.ink)
+                    SpeechBalloon(palette.surface, tail = Tail.Start) {
+                        Text(SAMPLE, fontFamily = FontFamily.Default, fontSize = 18.sp, lineHeight = 24.sp, color = palette.ink)
                     }
                     val text = phase.text.ifBlank { "…" }
                     val shown = if (text.length > 80) text.take(79).trimEnd() + "…" else text
-                    SpeechBalloon(pop.zap, Modifier.align(Alignment.End), tail = Tail.End, tailAt = 0.65f) {
+                    SpeechBalloon(palette.accent, Modifier.align(Alignment.End), tail = Tail.End) {
                         Text(
                             shown,
                             fontFamily = ComicNeue,
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp,
                             lineHeight = 22.sp,
-                            color = pop.onZap,
+                            color = palette.onAccent,
                         )
                     }
                 }
@@ -342,45 +341,34 @@ internal fun SayHiResult(phase: SayHi.Phase, onRetry: () -> Unit, modifier: Modi
                 Text(
                     "That's me: your first lettered line!",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = pop.inkSoft,
+                    color = palette.inkSoft,
                 )
             }
             is SayHi.Phase.Failed -> {
                 Spacer(Modifier.height(12.dp))
-                SpeechBalloon(pop.surface, tail = Tail.Top, tailAt = 0.2f) {
+                SpeechBalloon(palette.surface, tail = Tail.Top) {
                     Row(verticalAlignment = Alignment.Top) {
                         AlertBadge(Modifier.padding(top = 1.dp))
                         Spacer(Modifier.width(10.dp))
-                        Text(phase.message, style = MaterialTheme.typography.bodyLarge, color = pop.punchText)
+                        Text(phase.message, style = MaterialTheme.typography.bodyLarge, color = palette.danger)
                     }
                 }
                 if (phase.retry) {
                     Spacer(Modifier.height(12.dp))
-                    StickerButton("Try again", onRetry, style = StickerStyle.Surface, height = 48.dp)
+                    ActionButton("Try again", onRetry, style = ActionStyle.Surface, height = 48.dp)
                 }
             }
         }
     }
 }
 
-/** A small red "!" disc: the mark on anything Fuki could not do. */
 @Composable
 private fun AlertBadge(modifier: Modifier = Modifier) {
-    val pop = LocalPop.current
-    val glyph = with(LocalDensity.current) { 14.dp.toSp() }
+    val palette = LocalPalette.current
     Box(
-        modifier
-            .size(20.dp)
-            .clearAndSetSemantics { }
-            .drawWithCache {
-                val sw = 2.dp.toPx()
-                onDrawBehind {
-                    drawCircle(pop.punch)
-                    drawCircle(pop.stroke, size.minDimension / 2f - sw / 2f, style = Stroke(sw))
-                }
-            },
+        modifier.size(22.dp).clearAndSetSemantics { }.background(palette.sunsetWash, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        Text("!", fontFamily = ComicNeue, fontWeight = FontWeight.Bold, fontSize = glyph, lineHeight = glyph, color = pop.onPunch)
+        Text("!", fontWeight = FontWeight.Bold, fontSize = 14.sp, lineHeight = 16.sp, color = palette.sunset)
     }
 }

@@ -4,34 +4,16 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Typeface
-import android.util.TypedValue
+import android.graphics.Path
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AnimationUtils
-import androidx.core.content.res.ResourcesCompat
 import app.mangalens.R
 
 /**
- * The draggable 文A control, drawn on canvas so its two states can cross-fade
- * instead of snapping between backgrounds. LIVE is a flat yellow disc with an
- * ink rim and ink glyph: yellow against ink reads over a white page, a black
- * page and screentone alike, which a tinted or translucent disc never did.
- * PAUSED is a dark disc under a grey rim, with a small yellow "z" so the
- * state never rests on colour alone.
- *
- * The drop shadow is drawn, not an elevation: the button then costs no extra
- * outline layer, and the shadow stays the same hard, offset one the app uses.
- * Every paint derives from [liveness], so the cross-fade moves them together.
- *
- * Invalidation is demand-driven: the animators invalidate from their update
- * listeners and the busy ring re-posts itself from [onDraw] only while a pass
- * is running (and only when animations are on), so an idle button draws
- * nothing and costs no frames. [onDraw] allocates nothing.
- *
- * All geometry is inset from the view bounds far enough for the tap pulse's
- * 1.06 overshoot — the parent row clips children at its own edge, and a pulse
- * that outgrows the view loses its rim exactly at the moment it should pop.
+ * A draggable cat with a scarf, a sleeping face for pause, and a bolt for
+ * manual mode. Only an active translation requests animation frames. The
+ * static capture check uses the same ring without a running animator.
  */
 class FloatingButtonView(context: Context) : View(context) {
 
@@ -53,25 +35,34 @@ class FloatingButtonView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = dp(2f)
     }
-    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics)
-    }
-    private val napFace = runCatching { ResourcesCompat.getFont(context, R.font.comic_neue_bold) }.getOrNull()
-        ?: Typeface.create("sans-serif-medium", Typeface.BOLD)
-    private val napPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = NAP_Z
-        textAlign = Paint.Align.CENTER
-        typeface = napFace
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
-    }
-    private val napOutline = Paint(napPaint).apply {
-        color = NAP_OUTLINE
+    private val awake = requireNotNull(context.getDrawable(R.drawable.ic_fuki)).mutate()
+    private val asleep = requireNotNull(context.getDrawable(R.drawable.ic_fuki_asleep)).mutate()
+    private val badge = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bolt = Path()
+    private val keyline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFE5EBFF.toInt()
         style = Paint.Style.STROKE
-        strokeWidth = dp(3f)
-        strokeJoin = Paint.Join.ROUND
+        strokeWidth = dp(1.25f)
     }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val r = (minOf(w, h) * .38f).toInt()
+        awake.setBounds(w/2 - r, h/2 - r, w/2 + r, h/2 + r)
+        asleep.bounds = awake.bounds
+        val x = w * .78f
+        val y = h * .76f
+        val u = dp(1f)
+        bolt.reset()
+        bolt.moveTo(x + u, y - 5*u)
+        bolt.lineTo(x - 3.5f*u, y + .5f*u)
+        bolt.lineTo(x - .5f*u, y + .5f*u)
+        bolt.lineTo(x - u, y + 5*u)
+        bolt.lineTo(x + 3.5f*u, y - .5f*u)
+        bolt.lineTo(x + .5f*u, y - .5f*u)
+        bolt.close()
+    }
+
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = dp(4.5f)
@@ -128,6 +119,7 @@ class FloatingButtonView(context: Context) : View(context) {
         if (this.manual == manual) return
         this.manual = manual
         updateDescription()
+        invalidate()
     }
 
     /** Keep the arc still while capture is waiting for a checked frame. */
@@ -174,8 +166,19 @@ class FloatingButtonView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, discR, fillPaint)
         rimPaint.color = blendArgb(PAUSED_STROKE, LIVE_STROKE, liveness)
         canvas.drawCircle(cx, cy, discR, rimPaint)
-        glyphPaint.color = blendArgb(PAUSED_GLYPH, LIVE_GLYPH, liveness)
-        canvas.drawText(GLYPH, cx, cy - (glyphPaint.ascent() + glyphPaint.descent()) / 2f, glyphPaint)
+        canvas.drawCircle(cx, cy, discR - dp(1.25f), keyline)
+        awake.alpha = (liveness * 255).toInt()
+        asleep.alpha = 255 - awake.alpha
+        if (awake.alpha > 0) awake.draw(canvas)
+        if (asleep.alpha > 0) asleep.draw(canvas)
+        if (manual && !paused) {
+            badge.color = LIVE_STROKE
+            canvas.drawCircle(width * .78f, height * .76f, dp(7.7f), badge)
+            badge.color = 0xFFFFB38E.toInt()
+            canvas.drawCircle(width * .78f, height * .76f, dp(6.5f), badge)
+            badge.color = LIVE_STROKE
+            canvas.drawPath(bolt, badge)
+        }
         canvas.restore()
 
         // The ring stays outside the pulse transform: it reports pipeline
@@ -188,43 +191,19 @@ class FloatingButtonView(context: Context) : View(context) {
             canvas.drawArc(cx - ringR, cy - ringR, cx + ringR, cy + ringR, start, 270f, false, ringPaint)
             if (animate) postInvalidateOnAnimation()
         }
-
-        // The paused "z": the cue that never rests on colour alone. It sits
-        // inside the disc, above and right of the glyph, with an ink outline
-        // so it reads on the dark disc and on any page, and it is drawn last
-        // so the busy ring never runs through it.
-        val napAlpha = ((1f - liveness) * 255f).toInt().coerceIn(0, 255)
-        if (napAlpha > 0) {
-            val zx = cx + 0.50f * discR
-            val zy = cy - 0.45f * discR
-            napOutline.alpha = napAlpha
-            napPaint.alpha = napAlpha
-            canvas.drawText("z", zx, zy, napOutline)
-            canvas.drawText("z", zx, zy, napPaint)
-        }
     }
 
     companion object {
-        private const val GLYPH = "文A"
+        internal const val LIVE_FILL = 0xFF435ABB.toInt()
+        internal const val LIVE_STROKE = 0xFF15234A.toInt()
+        internal const val LIVE_GLYPH = 0xFFFFFAF1.toInt()
+        internal const val PAUSED_FILL = 0xFF1B2240.toInt()
+        internal const val PAUSED_STROKE = 0xFFABB8FC.toInt()
+        internal const val PAUSED_GLYPH = 0xFFE3E9FF.toInt()
+        private const val SHADOW = 0x58101939
+        private const val RING_HALO = 0xA6121E44.toInt()
+        private const val RING = 0xFFFF7659.toInt()
 
-        internal const val LIVE_FILL = 0xF2FFCC1A.toInt()
-        internal const val LIVE_STROKE = 0xFF1C1424.toInt()
-        internal const val LIVE_GLYPH = 0xFF1C1424.toInt()
-        internal const val PAUSED_FILL = 0xE62A2230.toInt()
-        internal const val PAUSED_STROKE = 0xFF8C8292.toInt()
-        internal const val PAUSED_GLYPH = 0xFFFFF4DC.toInt()
-        private const val SHADOW = 0x801C1424.toInt()
-        private const val NAP_Z = 0xFFFFCC1A.toInt()
-        private const val NAP_OUTLINE = 0xFF1C1424.toInt()
-        private const val RING_HALO = 0x731C1424
-        private const val RING = 0xFFD92B17.toInt()
-
-        /**
-         * Straight per-channel interpolation, alpha included — dropping the
-         * alpha channel would snap the translucent disc opaque mid-fade. [t]
-         * clamps to the unit range so an overshooting interpolator can never
-         * push a channel past its endpoints into a color neither state owns.
-         */
         fun blendArgb(from: Int, to: Int, t: Float): Int {
             val f = t.coerceIn(0f, 1f)
             fun ch(shift: Int): Int {

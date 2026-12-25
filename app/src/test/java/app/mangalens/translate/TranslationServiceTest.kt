@@ -54,6 +54,33 @@ class TranslationServiceTest {
     private val lines = listOf("괜찮아.", "내가 지켜줄게.")
 
     @Test
+    fun `word boundaries distinguish otherwise identical text in the cache`() {
+        fun key(text: String) = TranslationCache.key("Gemini", "KO", text)
+        assertTrue(key("아버지가 방에") != key("아버지 가방에"))
+        assertEquals(key("아버지가 방에"), key(" 아버지가\n  방에 "))
+    }
+
+    @Test
+    fun `one clean answer per OCR id is streamed remembered and replayed`() = runBlocking {
+        val srv = serve { ex ->
+            val content = """{"bubbles":[{"id":0.5,"en":"Wrong balloon."},{"id":0,"en":"It's\\nokay."},{"id":0,"en":"Second guess."},{"id":1,"en":"I'll\\nprotect you."}]}"""
+            val answer = JSONObject().put("message", JSONObject().put("content", content))
+            ex.respond(200, JSONObject().put("choices", JSONArray().put(answer)).toString())
+        }
+        val settings = custom(srv)
+        val service = TranslationService(TranslationCache())
+        val progress = mutableListOf<Map<Int, String>>()
+        val fresh = service.translate(lines, SourceLang.KO, settings) { texts, _ -> progress.add(texts) }
+        val clean = listOf("It's okay.", "I'll protect you.")
+        assertEquals(clean, fresh.texts)
+        assertTrue(progress.isNotEmpty())
+        assertTrue(progress.all { step -> step.all { (i, text) -> text == clean[i] } })
+        assertEquals(clean, service.translate(lines, SourceLang.KO, settings).texts)
+        assertEquals(clean.map { "— $it" }, StoryContext.snapshot())
+        assertEquals(1, srv.exchanges.size)
+    }
+
+    @Test
     fun `a mixed page paints independent cache hits before sending the new lines`() = runBlocking {
         val srv = serve { ex ->
             val content = """{"bubbles":[{"id":0,"en":"I'll protect you."}]}"""

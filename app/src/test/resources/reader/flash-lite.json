@@ -1,0 +1,97 @@
+{
+  "items": [
+    {
+      "box_2d": [
+        181,
+        743,
+        240,
+        887
+      ],
+      "who": "villain",
+      "src": "네가 도적\n두목이구나!\n혼내주마!",
+      "en": "So you're the bandit\nleader! I'll teach you\na lesson!"
+    },
+    {
+      "box_2d": [
+        151,
+        103,
+        250,
+        196
+      ],
+      "who": "villain",
+      "src": "흥, 요즘\n소문난\n그 꼬마\n영웅이군",
+      "en": "Hmph, you're that\nlittle hero everyone's\ntalking about lately."
+    },
+    {
+      "box_2d": [
+        278,
+        33,
+        492,
+        219
+      ],
+      "who": "villain",
+      "src": "엘프의\n은신처에\n혼자서\n쳐들어오다니,\n참 멍청한\n놈이군\n순식간에\n재로 만들어\n버리겠다",
+      "en": "To barge into an elf's\nhideout all alone...\nwhat a fool.\nI'll reduce you to ashes\nin an instant."
+    },
+    {
+      "box_2d": [
+        631,
+        532,
+        650,
+        569
+      ],
+      "kind": "speech",
+      "who": "bandit",
+      "src": "뭐?",
+      "en": "What?"
+    },
+    {
+      "box_2d": [
+        833,
+        110,
+        882,
+        191
+      ],
+      "kind": "speech",
+      "who": "bandit",
+      "src": "몸이\n움직이지\n않아",
+      "en": "I can't\nmove my\nbody!"
+    },
+    {
+      "box_2d": [
+        602,
+        765,
+        638,
+        868
+      ],
+      "kind": "speech",
+      "who": "hero",
+      "src": "그렇겐\n안 돼!",
+      "en": "Not so fast!"
+    },
+    {
+      "box_2d": [
+        757,
+        729,
+        775,
+        802
+      ],
+      "kind": "speech",
+      "who": "hero",
+      "src": "하아아!",
+      "en": "Haah!"
+    },
+    {
+      "box_2d": [
+        880,
+        715,
+        898,
+        885
+      ],
+      "kind": "speech",
+      "who": "hero",
+      "src": "구속 마법 발동!",
+      "en": "Binding magic, activate!"
+    }
+  ]
+}

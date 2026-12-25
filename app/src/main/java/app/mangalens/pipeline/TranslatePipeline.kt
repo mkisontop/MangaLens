@@ -787,8 +787,11 @@ class TranslatePipeline(
             recalled.orEmpty()
         }
 
-        // A strip read's answers, less the halves of balloons its edge cut.
-        fun fresh(items: List<PageItem>): List<PageItem> = (read as? StripRead)?.trim(items, remembered) ?: items
+        // A strip includes previously read lettering for context. Reposition
+        // only whole-page replies, where an OCR match belongs to this read.
+        var anchors: DialogueAnchors? = null
+        fun fresh(items: List<PageItem>): List<PageItem> =
+            (read as? StripRead)?.trim(items, remembered) ?: anchors?.align(items) ?: items
 
         // Lines the last stop's edge cut were read only as far as they
         // showed; recalled, they keep no wording over this stop's reading
@@ -842,11 +845,11 @@ class TranslatePipeline(
         val painting = Mutex()
         val anchored = async {
             val lined = lines.await()
-            if (analysis.ocrPending && lined.anchorLines.isNotEmpty()) {
-                painting.withLock {
-                    resolver.anchor(lined.anchorLines)
-                    if (resolver.awaitingAnchor) paint()
-                }
+            val locations = if (read is StripRead) null else DialogueAnchors(lined.bubbles, lined.detected)
+            painting.withLock {
+                anchors = locations
+                if (analysis.ocrPending && lined.anchorLines.isNotEmpty()) resolver.anchor(lined.anchorLines)
+                if (resolver.awaitingAnchor || (locations != null && locations.align(streamed) != streamed)) paint()
             }
             previews?.start(lined)
             lined

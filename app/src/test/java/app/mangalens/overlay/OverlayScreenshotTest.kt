@@ -22,7 +22,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Draws the overlay controls — the 文A button in each state, the status
+ * Draws the overlay controls — the floating cat in each state, the status
  * pill with short, long and alert messages, and the open quick menu — over
  * a white page and a black page, to build/ui-preview. They float over any
  * reader content, so both extremes have to read.
@@ -121,9 +121,9 @@ class OverlayScreenshotTest {
         }
         row.addView(btn)
         val scroll = if (scrolling) {
-            listOf(ScrollButtonView.Glyph.PAUSE to 44f, ScrollButtonView.Glyph.SLOWER to 36f, ScrollButtonView.Glyph.FASTER to 36f)
+            listOf(ScrollButtonView.Glyph.PAUSE to 48f, ScrollButtonView.Glyph.SLOWER to 48f, ScrollButtonView.Glyph.FASTER to 48f)
         } else {
-            listOf(ScrollButtonView.Glyph.SCROLL to 44f)
+            listOf(ScrollButtonView.Glyph.SCROLL to 48f)
         }
         for ((glyph, size) in scroll) {
             row.addView(ScrollButtonView(context, glyph).apply {
@@ -155,12 +155,12 @@ class OverlayScreenshotTest {
             val top = half * i
             drawPage(canvas, RectF(0f, top, w.toFloat(), top + half), dark)
             val rows = listOf(
-                controlsRow("awake!") { },
-                controlsRow("I'm on! Stop scrolling and I'll translate") { setBusy(true) },
-                controlsRow("napping · tap 文⁠A to wake me") { setPaused(true) },
-                controlsRow("⚠ AI couldn't read this page — rate limited") { setManual(true) },
+                controlsRow("Translation resumed") { },
+                controlsRow("Hands-free · Stop scrolling to translate") { setBusy(true) },
+                controlsRow("Paused · Tap the cat to resume") { setPaused(true) },
+                controlsRow("⚠ Rate limited · Try again later") { setManual(true) },
                 controlsRow(null) { setBusy(true); setPaused(true) },
-                controlsRow("speed 5", scrolling = true) { setPaused(true) },
+                controlsRow("Speed 5", scrolling = true) { setPaused(true) },
             )
             var y = top + dp(40f)
             for (row in rows) {
@@ -184,8 +184,9 @@ class OverlayScreenshotTest {
                 drawAt(canvas, row, dp(8f), dp(24f))
                 val menu = OverlayController.buildQuickMenu(context, FakeListener(paused, auto = !paused)) { }
                 measureWrap(menu)
-                // It hugs its longest item, as the overlay's wrap-content window lays it out.
+                // The menu leaves part of the page visible.
                 assertTrue(menu.measuredWidth < dp(320f))
+                assertTrue(menu.measuredHeight <= h - dp(82f))
                 // Where the overlay places it: the controls' corner, 58dp down.
                 drawAt(canvas, menu, dp(8f), dp(24f + 58f))
                 write(bmp, "31-overlay-menu" + (if (paused) "-paused" else "") + (if (dark) "-black-page" else "-white-page"))

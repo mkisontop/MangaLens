@@ -82,6 +82,17 @@ class LlmEngine(
             .put("bubbles", bubbles)
             .toString()
 
+        // A stream and its final JSON must select the same first valid
+        // answer per id. A later repeat cannot overwrite a visible line.
+        fun entry(o: JSONObject, seen: BooleanArray): Pair<Int, String>? {
+            val id = o.bubbleIndex(items.size) ?: return null
+            if (seen[id] || o.optString("kind") == "skip") return null
+            val en = ModelText.english(items[id], o.opt("en")) ?: return null
+            seen[id] = true
+            return id to en
+        }
+
+        val streamed = BooleanArray(items.size)
         val stream = if (onEntry == null) null else BubbleStream()
         val raw = LlmHttp.complete(
             settings, SYSTEM_PROMPT, stable, emptyList(), page,
@@ -89,10 +100,8 @@ class LlmEngine(
             vision = false,
             onDelta = if (stream == null) null else { delta ->
                 for (o in stream.feed(delta)) {
-                    val id = o.optInt("id", -1)
-                    if (id !in items.indices || o.optString("kind") == "skip") continue
-                    val en = o.optString("en", "")
-                    if (en.isNotBlank()) onEntry!!(id, en)
+                    val (id, en) = entry(o, streamed) ?: continue
+                    onEntry!!(id, en)
                 }
             },
         )
@@ -100,17 +109,13 @@ class LlmEngine(
         val reply = LlmHttp.extractJsonObject(raw)
         val out = MutableList(items.size) { "" }
         val who = MutableList(items.size) { "" }
+        val seen = BooleanArray(items.size)
         val arr = reply.optJSONArray("bubbles") ?: JSONArray()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val id = o.optInt("id", -1)
-            if (id !in items.indices) continue
-            if (o.optString("kind") == "skip") continue
-            val en = o.optString("en", "")
-            if (en.isNotBlank()) {
-                out[id] = en
-                who[id] = o.optString("who", "").trim().take(24)
-            }
+            val (id, en) = entry(o, seen) ?: continue
+            out[id] = en
+            who[id] = ModelText.line(o.opt("who")).take(24)
         }
         // A reply that lands after the reader moved on to another work (a
         // long pause, "New series") still translates its page, but what it
@@ -155,7 +160,7 @@ VOICE
 - Proofread every line: correct spelling, grammar and punctuation.
 
 DAMAGED INPUT
-This text came from on-device OCR and may contain recognition errors, scrambled column order, or stray characters. Reconstruct the intended sentence from context and the story so far — never translate garbage literally, never romanize the source. If a bubble is pure noise (UI scraps, page numbers, unreadable fragments), skip it rather than guessing wildly.
+This text came from on-device OCR and may contain recognition errors, scrambled column order, or stray characters. Translate only the readable words in this bubble. Use context to disambiguate them, never to fill in missing dialogue. No line breaks or escaped breaks in English. If a bubble is pure noise (UI scraps, page numbers, unreadable fragments), skip it rather than guessing wildly.
 
 SOUND EFFECTS
 Bubbles with "kind":"sfx" are sound effects: render as punchy comic onomatopoeia in CAPS (WHAM, BA-DUMP, KRAK). Japanese SFX cover states as well as sounds — silence (シーン), staring (ジー), nervousness (ドキドキ) — so translate the effect, not a literal noise. If an sfx fragment is meaningless, skip it.

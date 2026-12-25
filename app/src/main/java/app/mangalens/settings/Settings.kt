@@ -100,7 +100,7 @@ data class AppSettings(
     val darkGaps: Boolean = false,
     /** How dark the gaps go: dim grey, near-black, or as black as the overlay allows. */
     val gapShade: ShadeLevel = ShadeLevel.DARK,
-    /** Whether auto-scroll's button sits beside the 文A button. */
+    /** Whether auto-scroll's button sits beside the floating cat. */
     val autoScrollButton: Boolean = true,
     /** Auto-scroll's speed, 1 (a slow crawl) to 15 (a race). See ScrollPace. */
     val scrollLevel: Int = 4,

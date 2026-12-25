@@ -38,6 +38,18 @@ class ShapedTypesetTest {
     // ---- Shaper: per-line caps over a unit measure ----
 
     @Test
+    fun `unused cuts disappear on wider rows without damaging compounds or stammers`() {
+        val original = "I'm feeling fine with self-confidence. S-Sorry!"
+        val lines = listOf("I'm", "feel- ing fine", "with self- confidence.", "S-Sorry!")
+        assertEquals(original, TypeSet.joinPieces(original, lines).joinToString(" "))
+        assertEquals(
+            listOf("trans-", "forming self-confidence"),
+            TypeSet.joinPieces("transforming self-confidence", listOf("trans-", "forming self- confidence")),
+        )
+        assertEquals(listOf("I- I know"), TypeSet.joinPieces("I- I know", listOf("I- I know")))
+    }
+
+    @Test
     fun `lines are broken to their own caps, not greedily`() {
         // "AA BB" is 5 units; the middle line could take three words (8 of
         // 9) but the last line would then be a two-letter stub. Filling the

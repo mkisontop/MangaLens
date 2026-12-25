@@ -174,14 +174,14 @@ class VisionLlmEngine(
         seenIds: MutableSet<Int>,
     ): VisionBubble? {
         if (o.optString("kind") == "skip") return null
-        val en = o.optString("en", "").trim()
-        if (en.isEmpty()) return null
+        val id = if (o.has("id")) o.bubbleIndex(anchors.size) ?: return null else null
+        val src = ModelText.source(o.opt("src"))
+        val source = src.ifBlank { id?.let { anchors[it].text }.orEmpty() }
+        val en = ModelText.english(source, o.opt("en")) ?: return null
         val sfx = o.optString("kind") == "sfx"
-        val src = o.optString("src", "").trim()
-        val who = o.optString("who", "").trim().take(24)
+        val who = ModelText.line(o.opt("who")).take(24)
 
-        val id = o.optInt("id", -1)
-        if (id in anchors.indices) {
+        if (id != null) {
             if (!seenIds.add(id)) return null
             return VisionBubble(id, 0, 0, 0, 0, src, en, sfx, who)
         }
@@ -265,7 +265,7 @@ MISSED TEXT
 If real comic text is visible with NO magenta outline, add an entry WITHOUT an id and WITH "box":[x,y,width,height], each value 0-1000 normalized to the FULL image (x and width against image width, y and height against image height). Never add boxes for app or browser UI.
 This is ONLY for text that has no outline of its own. Never add a no-id entry for text inside an outlined region — answer that region by its id, once. In particular, put a long line entirely in its region's own "en"; never continue it into a second entry, and never repeat a line you already gave by id. A duplicate entry is painted as a second card next to the balloon it belongs to.
 
-Respond with compact single-line JSON only. Put "bubbles" first. Omit empty fields and sections.
+Translate visible lettering only. Never complete missing text from context. Write English on one line without break escapes. Respond with compact single-line JSON only. Put "bubbles" first. Omit empty fields and sections.
 {"bubbles":[{"id":0,"who":"<speaker>","src":"<original>","en":"<English>"},{"box":[x,y,w,h],"src":"...","en":"...","kind":"sfx"}],"new_terms":{"<source name/term>":"<English>"},"characters":{"<English name>":{"pronoun":"he|she|they","register":"<how they speak>","note":"<role or relationship>"}}}
 - One entry per detected region id (plus any no-id extras), in reading order. Omit "kind" for dialogue. Return skipped regions last with only their "id" and "kind":"skip".
 - "new_terms": only newly established proper nouns/terms not already in the glossary.

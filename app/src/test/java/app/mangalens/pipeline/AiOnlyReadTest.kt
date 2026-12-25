@@ -1,6 +1,7 @@
 package app.mangalens.pipeline
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -8,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import app.mangalens.ocr.OcrEngine
 import app.mangalens.ocr.OcrLine
+import app.mangalens.overlay.BubbleOverlayView
 import app.mangalens.settings.AiReasoning
 import app.mangalens.settings.AiVisionMode
 import app.mangalens.settings.AppSettings
@@ -27,6 +29,10 @@ import app.mangalens.translate.PreviewTranslator
 import app.mangalens.translate.StoryContext
 import app.mangalens.translate.TranslationCache
 import app.mangalens.translate.TranslationService
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -45,11 +51,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 /**
  * The default is AI only. Optional previews never become the page's
@@ -364,6 +368,75 @@ class AiOnlyReadTest {
         override suspend fun recognize(bitmap: Bitmap, setting: SourceLang) =
             Result(items.map { OcrLine(it.src, it.box, false) }, SourceLang.KO)
         override suspend fun recognizeRegion(bitmap: Bitmap, lang: SourceLang?) = emptyList<OcrLine>()
+    }
+
+    /**
+     * An actual Gemini 3.5 Flash-Lite reply recorded against an eight-balloon
+     * synthetic Korean page. The OCR boxes below are the fixture's known
+     * text bounds. No user pages, credentials or live model are required.
+     */
+    @Test
+    fun `recorded Flash Lite page reaches Android lettering once per balloon`() = runBlocking {
+        val ai = failingAi()
+        val frame = requireNotNull(AiOnlyReadTest::class.java.getResourceAsStream("/reader/dialogue.png")).use {
+            BitmapFactory.decodeStream(it)!!
+        }.apply { density = Bitmap.DENSITY_NONE }
+        val raw = requireNotNull(AiOnlyReadTest::class.java.getResourceAsStream("/reader/flash-lite.json")).bufferedReader().use { it.readText() }
+        val regions = listOf(
+            "네가 도적 두목이구나! 혼내주마!" to Rect(588, 214, 733, 322),
+            "흥, 요즘 소문난 그 꼬마 영웅이군" to Rect(72, 201, 166, 325),
+            "엘프의 은신처에 혼자서 쳐들어오다니, 참 멍청한 놈이군 순식간에 재로 만들어 버리겠다" to Rect(57, 387, 187, 641),
+            "그렇겐 안 돼!" to Rect(608, 748, 687, 816),
+            "하아아!" to Rect(562, 917, 646, 951),
+            "구속 마법 발동!" to Rect(569, 1155, 730, 1189),
+            "뭐?" to Rect(398, 761, 443, 795),
+            "몸이 움직이지 않아" to Rect(72, 1062, 170, 1160),
+        )
+        val input = regions.map { (src, box) -> PageItem(box, ItemKind.SPEECH, src, "") }
+        val options = settings.copy(model = "gemini-3.5-flash-lite")
+        val transport = PageReader.Transport { _, _, _, sent, finish, delta ->
+            sent()
+            for (chunk in raw.chunked(7)) delta(chunk)
+            finish("STOP")
+            raw
+        }
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(input), TranslationService(cache), cache)
+        val reader = PageReader(options, null, null, transport, race = 1)
+        val read = reader.start(this, frame, SourceLang.KO)
+        val result = pipeline.translate(pipeline.analyze(frame, options), options, read = read)
+        val screen = frame.copy(Bitmap.Config.ARGB_8888, true)
+        val view = BubbleOverlayView(RuntimeEnvironment.getApplication())
+        view.layout(0, 0, screen.width, screen.height)
+        view.setBubbles(result.bubbles, frame)
+        view.draw(Canvas(screen))
+        val out = File("build/render-preview").apply { mkdirs() }
+        File(out, "flash-lite.png").outputStream().use { screen.compress(Bitmap.CompressFormat.PNG, 100, it) }
+
+        assertTrue("unnecessary gap request for " + ai.exchanges.map { it.body.takeLast(350) }, ai.exchanges.isEmpty())
+        assertEquals(8, result.bubbles.size)
+        fun words(s: String) = s.filter(Char::isLetterOrDigit)
+        for ((text, region) in regions) {
+            val card = result.bubbles.single { words(it.original) == words(text) }
+            assertTrue("$text over "+card.box, card.box.contains(region.centerX(), region.centerY()))
+            assertFalse(card.translated.contains("\\n") || card.translated.contains('\n'))
+        }
+    }
+
+    @Test
+    fun `matching full source text puts swapped model boxes back in their own balloons`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(320f to "기다려요!", 800f to "돌아가세요!")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache)
+        val swapped = listOf(
+            sources[0].copy(box = Rect(sources[1].box), src = "기다\n려요!", en = "Wait!"),
+            sources[1].copy(box = Rect(sources[0].box), en = "Go back!"),
+        )
+        val result = pipeline.translate(pipeline.analyze(frame, settings), settings, read = CannedRead(swapped))
+        assertEquals(listOf("Wait!", "Go back!"), result.bubbles.sortedBy { it.box.centerY() }.map { it.translated })
+        assertTrue("correct placement needs no second translation", ai.exchanges.isEmpty())
+        assertEquals(sources.map { it.box }, pipeline.lastItems.map { it.box })
     }
 
     @Test

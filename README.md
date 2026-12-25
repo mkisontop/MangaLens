@@ -1,4 +1,4 @@
-# MangaLens 文A
+# MangaLens
 
 [![build](https://github.com/mkisontop/mangalens/actions/workflows/build.yml/badge.svg)](https://github.com/mkisontop/mangalens/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/mkisontop/mangalens?label=release)](https://github.com/mkisontop/mangalens/releases/latest)
@@ -23,6 +23,27 @@ The current release is [**2.1.0**](https://github.com/mkisontop/MangaLens/releas
 If you have 2.0.0 or any official version since 0.9.2, open **MangaLens.apk**
 and choose **Update**. Leave MangaLens installed to keep your settings
 and keys. Still on 0.9.1? Follow the [one-time update instructions](#one-time-update-from-091).
+
+## What's new in 2.2.0
+
+<img src="marketing/twilight/reader.webp" width="225" alt="MangaLens home in light mode"> <img src="marketing/twilight/active.webp" width="225" alt="Translation session at night"> <img src="marketing/twilight/settings.webp" width="225" alt="The reading and scroll settings">
+
+A little white cat follows you from the seaside home screen to the page.
+Pick **Page language** and **Reading mode** right on the home screen.
+Choose **Translator** to check your model, test your key or return to **Automatic**.
+The app follows the device theme and respects reduced motion.
+
+**Unexpected wording or misplaced text?** Hold the cat and choose **Peek 4s**
+to compare the original. If you have a Flash-Lite model selected, try
+**Translator → Automatic** to use Flash for the full page. MangaLens keeps
+a model you chose until you change it.
+
+The reader cleans escaped line breaks before a line can reach the screen or
+story context. It ignores replies without supporting source text and repeated
+answers for the same bubble. When the device and AI agree on a distinctive
+line but disagree on its location, MangaLens can use the device's text bounds.
+These checks run locally. AI translations can still miss context or misread
+the source.
 
 ## Faster reading in 2.1
 
@@ -79,18 +100,17 @@ See the [release notes](CHANGELOG.md#200) for lettering and scrolling fixes.
 
 ## How it feels
 
-1. Open MangaLens and do the two setup steps Fuki shows you: let it float
-   over other apps, then give it a brain — tap **Get a free key** (Google AI
-   Studio, no card needed), copy the key, and tap **Paste my key**. Fuki
-   letters a test line to show the key works.
-2. Tap Fuki, the big yellow **GO!** balloon → allow screen capture. While
-   translation is paused Fuki naps; tap it to wake it up.
+1. Tap **Open display settings**, allow MangaLens to appear over other
+   apps, then return. Choose **Get a Gemini key**, copy a key from Google
+   AI Studio and tap **Paste my key**. MangaLens translates a short Korean
+   line so you can check the connection.
+2. Choose **Start translating** and allow screen capture.
 3. Switch to Brave and read your manhwa like normal.
 4. Every time you stop scrolling, English appears **in** the page, line by
    line as it is translated — each balloon wiped clean and re-lettered in a
    comic face, narration and text on the art erased and re-lettered in their
    own colours, the way a scanlation typesets it. On Android 12 and later the
-   page is a little darker while MangaLens is awake: that is what keeps the
+   page is a little darker while translation is running: that is what keeps the
    original from showing through the English (see
    [No ghosts](#no-ghosts)).
 5. Scroll on — the overlays clear instantly so the page underneath is never
@@ -98,30 +118,34 @@ See the [release notes](CHANGELOG.md#200) for lettering and scrolling fixes.
    already read can reappear while newly revealed lines are translated.
    A verified page from the cache can return without a new translation.
 
-A floating **文A** button is always available, with a busy ring while a pass
-runs. **Tap** pauses and resumes in hands-free mode, and translates the page
-in tap-to-translate mode; **long-press** opens the quick menu (translate this
-page, pause, auto-scroll, peek at the original art, **🌙 dark gaps**, tap-to-translate mode,
-Tweaks, stop). Beside it, **▼** starts [auto-scroll](#auto-scroll). Every
-setting lives on one **Tweaks** page, which the quick menu opens directly.
+<img align="right" src="marketing/twilight/menu.webp" width="210" alt="The floating quick menu over a test page">
 
-**Reading manhwa at night?** Long-press the button and pick **🌙 Dark gaps
-between panels**. The white space between panels goes dark and the art is left
-exactly as drawn — see [Dark gaps](#dark-gaps-manhwa-night-mode) below. It works
-on any site or app, with or without translation.
+**Tap the cat** to pause or resume in hands-free mode. In tap mode the
+lightning badge means a tap translates this page. A moving ring shows that
+a translation is underway. Drag the cat to move it.
 
+**Hold the cat** for Translate page, Pause or Resume, Peek, Scroll, reading
+mode, Dark gaps, New series, Tweaks and Stop translating. New series clears
+the previous story context when you switch books. The double arrow beside
+the cat starts [auto-scroll](#auto-scroll).
+
+**Reading manhwa at night?** Choose **Turn on dark gaps** in the floating
+menu. Only the space between panels goes dark. See
+[Dark gaps](#dark-gaps-manhwa-night-mode) for details.
+
+<br clear="right">
 
 ## Auto-scroll
 
 MangaLens can scroll the page for you, in any app — Brave, a reader app,
-anything that scrolls — with translation on or napping.
+anything that scrolls — with translation on or paused.
 
 - **Turn it on once:** Tweaks → Auto-scroll → **Turn on**, and switch on
   **MangaLens auto-scroll** in Accessibility. On Android 13 and later a
   switch for an app installed from a download starts greyed out: open
   **App info** (the link under the button), tap ⋮ → **Allow restricted
   settings**, and switch it on again.
-- **Tap ▼** beside the 文A bubble and the page starts moving. **−** and **+**
+- **Tap the double arrow** beside the cat and the page starts moving. **−** and **+**
   change the speed as it goes, from 1, a slow crawl, to 15, about a screen
   a second on a phone (Tweaks → Auto-scroll → Speed sets where it starts);
   **❚❚** stops it. **Touch the screen** and it pauses; it carries on
@@ -133,11 +157,9 @@ anything that scrolls — with translation on or napping.
   the empty gaps between panels. No AI and no connection are involved.
   **Tweaks → Slow down for big balloons** switches that off for one steady
   speed.
-- **Translation napping** (tap 文A): the page glides without stopping.
-  **Translation awake:** a page that never stops would never be translated,
-  so the page glides half a screen, holds while that stop is translated, and
-  holds on for as long as its new English takes to read, then glides on.
-  Tap 文A to switch between the two whenever you like.
+- **Pause translation** to glide without stopping. With translation
+  running, the page advances half a screen at a time and waits for you
+  to read before moving on.
 
 The drag goes through an accessibility service, because on Android only an
 accessibility service may touch another app's screen. It asks for nothing
@@ -152,9 +174,8 @@ slow-down reads the page through the screen capture MangaLens already has.
    `checksums.txt` if you want to verify the download.
 2. Open it on your phone or tablet → allow installing from unknown sources
    (Android's standard prompt for apps outside the Play Store).
-3. Open MangaLens and follow Fuki's two steps: allow "Display over other
-   apps", then get a free Gemini key and tap **Paste my key**. Fuki proves the
-   key by lettering a Korean line, and you're ready to tap **GO!**.
+3. Open MangaLens, allow it to display over other apps, then paste a
+   Gemini key. After the test translation, tap **Start translating**.
 
 Auto-scroll needs an accessibility service ("MangaLens auto-scroll"): only
 an accessibility service may move another app's page. Where Play Protect's
@@ -178,15 +199,15 @@ erased patch with the page's share already taken off, so on screen the two
 meet at exactly the same level and nothing of the original shows through. No
 extra permission is involved.
 
-The page is a little darker while MangaLens is awake and back to full
-brightness while it naps. Rather have full brightness and the faint ghost?
+The page is a little darker while translation is running and back to full
+brightness while paused. Rather have full brightness and the faint ghost?
 Switch off **Tweaks → No ghosts**. Light lettering on dark art (white text
 with a black outline) can still leave a trace: over white, the darkest the
 overlay can show is a fifth of it.
 
 Updating is automatic-ish: the app makes one anonymous check against this
-repository's latest release when you open it, and shows a small **NEW!**
-sticker when a newer version exists. Nothing downloads without your tap.
+repository's latest release when you open it, and shows a download icon
+when a newer version exists. Nothing downloads without your tap.
 
 ### One-time update from 0.9.1
 
@@ -799,7 +820,7 @@ for how it works.
 
 **The page looks darker while MangaLens runs?** That is the veil that keeps
 the original from ghosting through on Android 12 and later. It lifts while
-MangaLens naps, and **Tweaks → No ghosts** turns it off.
+translation pauses, and **Tweaks → No ghosts** turns it off.
 
 **"App blocked to protect your device" when installing?** That is Play
 Protect's enhanced fraud protection refusing a downloaded app with an
@@ -807,7 +828,7 @@ accessibility service, which [auto-scroll](#auto-scroll) needs. See
 [Install](#install) for the way round.
 
 **Auto-scroll doesn't move the page?** Check **MangaLens auto-scroll** is on
-in Accessibility (Tweaks → Auto-scroll says so). If ▼ keeps saying
+in Accessibility (Tweaks → Auto-scroll says so). If the scroll button keeps saying
 "couldn't scroll here", the app you are reading in may not scroll by drag;
 scroll it by hand once to check.
 
@@ -844,8 +865,8 @@ eat too.
 
 ## License
 
-[MIT](LICENSE). The bundled Comic Neue fonts are under the
-[SIL Open Font License](FONTS-LICENSE-OFL.txt). The English hyphenation
+[MIT](LICENSE). The bundled [Comic Neue](FONTS-LICENSE-OFL.txt) and
+[Plus Jakarta Sans](PLUS-JAKARTA-SANS-OFL.txt) fonts use the SIL Open Font License. The English hyphenation
 patterns ([hyph-en-us.tex](app/src/main/resources/app/mangalens/overlay/hyph-en-us.tex),
 from TeX's hyph-utf8, © 1990, 2004, 2005 Gerard D.C. Kuiken) are free to copy
 and change with their notice kept, as that file states.

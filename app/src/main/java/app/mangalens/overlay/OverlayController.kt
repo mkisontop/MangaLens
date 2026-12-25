@@ -75,6 +75,7 @@ class OverlayController(private val context: Context, private val listener: List
     private var scrolling = false
     private var pill: TextView? = null
     private var menu: LinearLayout? = null
+    private var menuLp: WindowManager.LayoutParams? = null
     private var controlsLp: WindowManager.LayoutParams? = null
     private var attached = false
     private val hidePill = Runnable { pill?.visibility = View.GONE }
@@ -208,7 +209,7 @@ class OverlayController(private val context: Context, private val listener: List
 
     /**
      * Screen regions occupied by MangaLens's own floating controls. Excluded
-     * from OCR so the app never translates its own 文A button ("Sentence A").
+     * from OCR so the app never translates its own status or menu.
      */
     fun overlayExclusions(): List<android.graphics.Rect> {
         val out = ArrayList<android.graphics.Rect>(2)
@@ -219,10 +220,12 @@ class OverlayController(private val context: Context, private val listener: List
             val h = if (row.height > 0) row.height else dp(52f)
             val m = dp(6f)
             out.add(android.graphics.Rect(lp.x - m, lp.y - m, lp.x + w + m, lp.y + h + m))
-            menu?.let { mv ->
-                val mw = if (mv.width > 0) mv.width else dp(240f)
-                val mh = if (mv.height > 0) mv.height else dp(380f)
-                out.add(android.graphics.Rect(lp.x - m, lp.y + dp(58f) - m, lp.x + mw + m, lp.y + dp(58f) + mh + m))
+            val popup = menu
+            val position = menuLp
+            if (popup != null && position != null) {
+                val right = position.x + popup.measuredWidth
+                val bottom = position.y + popup.measuredHeight
+                out.add(android.graphics.Rect(position.x - m, position.y - m, right + m, bottom + m))
             }
         }
         return out
@@ -290,7 +293,7 @@ class OverlayController(private val context: Context, private val listener: List
     }
 
     /**
-     * Whether auto-scroll's button is offered beside 文A. It stays while
+     * Whether auto-scroll's button is offered beside the cat. It stays while
      * the page is moving, whatever the setting says: it is how the page is
      * stopped.
      */
@@ -374,7 +377,6 @@ class OverlayController(private val context: Context, private val listener: List
         var startX = 0
         var startY = 0
         var moved = false
-        var downTime = 0L
         val longPress = Runnable {
             moved = true
             showMenu()
@@ -385,26 +387,26 @@ class OverlayController(private val context: Context, private val listener: List
                     downX = e.rawX; downY = e.rawY
                     startX = lp.x; startY = lp.y
                     moved = false
-                    downTime = System.currentTimeMillis()
                     v.postDelayed(longPress, 480)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
                     val dy = e.rawY - downY
-                    if (moved || abs(dx) > dp(6f) || abs(dy) > dp(6f)) {
+                    if (!menuOpen && (moved || abs(dx) > dp(6f) || abs(dy) > dp(6f))) {
                         if (!moved) {
                             moved = true
                             v.removeCallbacks(longPress)
                         }
-                        lp.x = startX + dx.toInt()
-                        lp.y = startY + dy.toInt()
+                        val display = context.resources.displayMetrics
+                        lp.x = (startX + dx.toInt()).coerceIn(0, (display.widthPixels - row.width).coerceAtLeast(0))
+                        lp.y = (startY + dy.toInt()).coerceIn(0, (display.heightPixels - row.height).coerceAtLeast(0))
                         controls?.let { c -> runCatching { wm.updateViewLayout(c, lp) } }
                         footprintChanged()
                     }
                 }
                 MotionEvent.ACTION_UP -> {
                     v.removeCallbacks(longPress)
-                    if (!moved && System.currentTimeMillis() - downTime < 450) v.performClick()
+                    if (!moved) v.performClick()
                 }
                 MotionEvent.ACTION_CANCEL -> v.removeCallbacks(longPress)
             }
@@ -420,17 +422,17 @@ class OverlayController(private val context: Context, private val listener: List
 
     /** Auto-scroll's start/stop button and its speed buttons, which show only while the page moves. */
     private fun buildScrollButtons(): List<View> {
-        fun button(glyph: ScrollButtonView.Glyph, size: Float, action: () -> Unit) =
+        fun button(glyph: ScrollButtonView.Glyph, action: () -> Unit) =
             ScrollButtonView(context, glyph).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginStart = dp(2f) }
+                layoutParams = LinearLayout.LayoutParams(dp(48f), dp(48f)).apply { marginStart = dp(2f) }
                 setOnClickListener { v ->
                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     action()
                 }
             }
-        val go = button(ScrollButtonView.Glyph.SCROLL, 44f) { listener.onToggleAutoScroll() }
-        val down = button(ScrollButtonView.Glyph.SLOWER, 36f) { listener.onScrollSpeed(-1) }
-        val up = button(ScrollButtonView.Glyph.FASTER, 36f) { listener.onScrollSpeed(+1) }
+        val go = button(ScrollButtonView.Glyph.SCROLL) { listener.onToggleAutoScroll() }
+        val down = button(ScrollButtonView.Glyph.SLOWER) { listener.onScrollSpeed(-1) }
+        val up = button(ScrollButtonView.Glyph.FASTER) { listener.onScrollSpeed(+1) }
         scrollButton = go
         slower = down
         faster = up
@@ -454,8 +456,21 @@ class OverlayController(private val context: Context, private val listener: List
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
-        lp.x = lpControls.x
-        lp.y = lpControls.y + dp(58f)
+        val display = context.resources.displayMetrics
+        val edge = dp(8f)
+        val top = dp(28f)
+        val bottom = display.heightPixels - dp(36f)
+        col.measure(
+            View.MeasureSpec.makeMeasureSpec((display.widthPixels - edge * 2).coerceAtLeast(1), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec((bottom - top).coerceAtLeast(1), View.MeasureSpec.AT_MOST),
+        )
+        lp.width = col.measuredWidth
+        lp.height = col.measuredHeight
+        val below = lpControls.y + maxOf(dp(52f), controls?.height ?: 0) + dp(6f)
+        val above = lpControls.y - col.measuredHeight - dp(6f)
+        val y = if (below + col.measuredHeight <= bottom || above < top) below else above
+        lp.x = lpControls.x.coerceIn(edge, (display.widthPixels - edge - lp.width).coerceAtLeast(edge))
+        lp.y = y.coerceIn(top, (bottom - lp.height).coerceAtLeast(top))
 
         col.setOnTouchListener { _, e ->
             if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
@@ -470,6 +485,7 @@ class OverlayController(private val context: Context, private val listener: List
 
         wm.addView(col, lp)
         menu = col
+        menuLp = lp
         footprintChanged()
     }
 
@@ -480,42 +496,58 @@ class OverlayController(private val context: Context, private val listener: List
          * it can be drawn on its own.
          */
         internal fun buildQuickMenu(context: Context, listener: Listener, dismiss: () -> Unit): LinearLayout {
-            val col = OverlayStyle.menuPanel(context)
-            fun item(label: String, icon: Int, color: Int = OverlayStyle.MENU_INK, action: () -> Unit) {
-                col.addView(OverlayStyle.menuRow(context, label, icon, color).apply {
+            val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            val shortcuts = OverlayStyle.shortcuts(context)
+            fun item(
+                label: String,
+                icon: Int,
+                description: String = label,
+                color: Int = OverlayStyle.MENU_INK,
+                primary: Boolean = false,
+                tile: Boolean = false,
+                action: () -> Unit,
+            ) {
+                val compact = tile && context.resources.configuration.fontScale <= 1.3f
+                val view = OverlayStyle.menuRow(context, label, icon, color, primary, compact).apply {
+                    if (description != label) contentDescription = description
                     setOnClickListener {
                         dismiss()
                         action()
                     }
-                })
+                }
+                if (compact) {
+                    shortcuts.addView(view, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        if (shortcuts.childCount > 0) marginStart = (6 * context.resources.displayMetrics.density).toInt()
+                    })
+                } else col.addView(view, -1, -2)
             }
-            item("Translate this page", R.drawable.ic_menu_bolt) { listener.onTranslateNow() }
+            item("Translate page", R.drawable.ic_menu_bolt, color = OverlayStyle.MENU_PAPER, primary = true) {
+                listener.onTranslateNow()
+            }
+            if (context.resources.configuration.fontScale <= 1.3f) col.addView(shortcuts, -1, -2)
             if (listener.isPaused()) {
-                item("Wake up (resume)", R.drawable.ic_menu_play) { listener.onTogglePause() }
+                item("Resume", R.drawable.ic_menu_play, tile = true) { listener.onTogglePause() }
             } else {
-                item("Pause for a nap", R.drawable.ic_menu_pause) { listener.onTogglePause() }
+                item("Pause", R.drawable.ic_menu_pause, tile = true) { listener.onTogglePause() }
             }
+            item("Peek 4s", R.drawable.ic_menu_peek, "Show original for four seconds", tile = true) { listener.onPeek() }
             if (listener.isAutoScrolling()) {
-                item("Stop auto-scroll", R.drawable.ic_menu_pause) { listener.onToggleAutoScroll() }
+                item("Stop scroll", R.drawable.ic_menu_pause, "Stop auto-scroll", tile = true) { listener.onToggleAutoScroll() }
             } else {
-                item("Auto-scroll the page", R.drawable.ic_menu_scroll) { listener.onToggleAutoScroll() }
+                item("Scroll", R.drawable.ic_menu_scroll, "Start auto-scroll", tile = true) { listener.onToggleAutoScroll() }
             }
             if (listener.isAutoMode()) {
-                item("Switch to tap-to-translate", R.drawable.ic_menu_tap) { listener.onToggleMode() }
+                item("Switch to tap mode", R.drawable.ic_menu_tap) { listener.onToggleMode() }
             } else {
                 item("Switch to hands-free", R.drawable.ic_menu_hands_free) { listener.onToggleMode() }
             }
-            item("Peek at the original (4 s)", R.drawable.ic_menu_peek) { listener.onPeek() }
-            if (listener.isDarkGapsOn()) {
-                item("Dark gaps: on, tap to turn off", R.drawable.ic_menu_moon) { listener.onToggleDarkGaps() }
-            } else {
-                item("Dark gaps between panels", R.drawable.ic_menu_moon) { listener.onToggleDarkGaps() }
-            }
-            item("New series: forget names", R.drawable.ic_menu_book) { listener.onNewSeries() }
+            val gaps = if (listener.isDarkGapsOn()) "Turn off dark gaps" else "Turn on dark gaps"
+            item(gaps, R.drawable.ic_menu_moon) { listener.onToggleDarkGaps() }
+            item("New series · reset names", R.drawable.ic_menu_book) { listener.onNewSeries() }
             item("Tweaks", R.drawable.ic_menu_tweaks) { listener.onOpenSettings() }
             col.addView(OverlayStyle.menuDivider(context))
-            item("Stop translating", R.drawable.ic_menu_stop, OverlayStyle.MENU_STOP) { listener.onStopRequested() }
-            return col
+            item("Stop translating", R.drawable.ic_menu_stop, color = OverlayStyle.MENU_STOP) { listener.onStopRequested() }
+            return OverlayStyle.menuPanel(context, col)
         }
     }
 
@@ -523,6 +555,7 @@ class OverlayController(private val context: Context, private val listener: List
         val open = menu ?: return
         runCatching { wm.removeView(open) }
         menu = null
+        menuLp = null
         footprintChanged()
     }
 }

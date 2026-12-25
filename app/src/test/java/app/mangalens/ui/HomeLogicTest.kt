@@ -101,7 +101,7 @@ class HomeLogicTest {
         assertEquals("Gemini said no to that key. Copy the whole key again, then tap Paste.", messages[0])
         assertEquals("I can't reach the internet. Check your connection and try again.", messages[1])
         assertTrue(messages[2].startsWith("Gemini says slow down"))
-        assertTrue(messages[3].contains("Tweaks → More options"))
+        assertTrue(messages[3].contains("Tweaks → AI"))
         assertTrue(messages[4].startsWith("Gemini declined"))
         assertEquals("Gemini is having a moment. Try again shortly.", messages[6])
         assertEquals("Gemini took too long to answer. Try again?", messages[7])
@@ -173,8 +173,8 @@ class HomeLogicTest {
     }
 
     @Test
-    fun `the mark never splits across lines, and tips are distinct`() {
-        assertEquals("文⁠A", MARK)
+    fun `the floating cat is named consistently and tips are distinct`() {
+        assertEquals("cat", MARK)
         assertEquals(TIPS.size, TIPS.toSet().size)
         assertNotEquals(0, TIPS.size)
         assertTrue(TIPS.none { "文A" in it })

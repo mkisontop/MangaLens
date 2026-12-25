@@ -22,6 +22,6 @@ class TranslationCache(private val maxEntries: Int = 1500) {
         private val whitespace = Regex("\\s+")
 
         fun key(namespace: String, lang: String, text: String) =
-            namespace + "|" + lang + "|" + text.replace(whitespace, "")
+            namespace + "|" + lang + "|" + text.trim().replace(whitespace, " ")
     }
 }

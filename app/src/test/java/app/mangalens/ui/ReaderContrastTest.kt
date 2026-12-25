@@ -14,7 +14,7 @@ import org.junit.Test
  * checked against both a white and a black page, since it floats over
  * whatever the reader has open.
  */
-class PopContrastTest {
+class ReaderContrastTest {
 
     private fun argb(c: Color) = c.toArgb()
 
@@ -34,49 +34,49 @@ class PopContrastTest {
         assertTrue("$name is %.2f:1, needs %.1f:1".format(r, min), r >= min)
     }
 
-    private fun textPairs(p: PopColors) = listOf(
+    private fun textPairs(p: ReaderPalette) = listOf(
         "ink/paper" to (p.ink to p.paper),
         "ink/surface" to (p.ink to p.surface),
         "inkSoft/paper" to (p.inkSoft to p.paper),
         "inkSoft/surface" to (p.inkSoft to p.surface),
         "inkSoft/surfaceHi" to (p.inkSoft to p.surfaceHi),
-        "onPunch/punch" to (p.onPunch to p.punch),
-        "onZap/zap" to (p.onZap to p.zap),
-        "punchText/paper" to (p.punchText to p.paper),
-        "punchText/surface" to (p.punchText to p.surface),
-        "punchText/zapSoft" to (p.punchText to p.zapSoft),
-        "ink/zapSoft" to (p.ink to p.zapSoft),
-        "faceInk/sleepBody" to (p.faceInk to p.sleepBody),
-        "faceInk/zap" to (p.faceInk to p.zap),
+        "onAccent/accent" to (p.onAccent to p.accent),
+        "onPeach/peach" to (p.onPeach to p.peach),
+        "danger/paper" to (p.danger to p.paper),
+        "danger/surface" to (p.danger to p.surface),
+        "danger/indigoWash" to (p.danger to p.indigoWash),
+        "ink/indigoWash" to (p.ink to p.indigoWash),
+        "sunset/sunsetWash" to (p.sunset to p.sunsetWash),
+        "sea/seaWash" to (p.sea to p.seaWash),
+        "indigo/indigoWash" to (p.indigo to p.indigoWash),
+        "accent/surface" to (p.accent to p.surface),
+        "error/sunsetWash" to (p.danger to p.sunsetWash),
     )
 
-    private fun shapePairs(p: PopColors) = listOf(
-        "faceInk/punch" to (p.faceInk to p.punch),
+    private fun shapePairs(p: ReaderPalette) = listOf(
         "stroke/paper" to (p.stroke to p.paper),
         "stroke/surface" to (p.stroke to p.surface),
-        "zap/faceInk" to (p.zap to p.faceInk),
-        "zapSoftStroke/zapSoft" to (p.zapSoftStroke to p.zapSoft),
-        "zapSoftStroke/paper" to (p.zapSoftStroke to p.paper),
+        "indigo/indigoWash" to (p.indigo to p.indigoWash),
+        "indigo/paper" to (p.indigo to p.paper),
     )
 
     @Test
     fun `text pairs reach 4·5 to 1 in both themes`() {
-        for ((theme, p) in listOf("light" to LightPop, "dark" to DarkPop)) {
+        for ((theme, p) in listOf("light" to LightPalette, "dark" to DarkPalette)) {
             for ((name, pair) in textPairs(p)) check("$theme $name", argb(pair.first), argb(pair.second), 4.5)
         }
     }
 
     @Test
-    fun `outlines and Fuki's features reach 3 to 1 in both themes`() {
-        for ((theme, p) in listOf("light" to LightPop, "dark" to DarkPop)) {
+    fun `control borders and selected states reach 3 to 1 in both themes`() {
+        for ((theme, p) in listOf("light" to LightPalette, "dark" to DarkPalette)) {
             for ((name, pair) in shapePairs(p)) check("$theme $name", argb(pair.first), argb(pair.second), 3.0)
         }
     }
 
     @Test
-    fun `Fuki's face colours do not change with the theme`() {
-        assertEquals(LightPop.faceInk, DarkPop.faceInk)
-        assertEquals(LightPop.sleepBody, DarkPop.sleepBody)
+    fun `the floating menu has a high contrast primary action`() {
+        check("primary action", OverlayStyle.MENU_PAPER, OverlayStyle.MENU_PRIMARY, 4.5)
     }
 
     @Test

@@ -1402,6 +1402,47 @@ class PageReaderTest {
     }
 
     @Test
+    fun `Flash Lite escaped breaks never reach the stream or next page context`() = runBlocking {
+        // After JSON decoding, some strings still contain a backslash and an n.
+        val text = reply(
+            item(listOf(100, 50, 400, 300), "speech", "", "지금\\n기분이\\n어때?", "How are\\nyou\\nfeeling?"),
+            item(listOf(400, 50, 600, 300), "speech", "", "여기야!", "Over\\r\\nhere!"),
+            item(listOf(700, 50, 900, 300), "speech", "", "괜찮아.", "I'm \\\\n fine."),
+        )
+        val transport = FakeTransport { _, _, delta -> streamOut(text, delta, size = 1) }
+        val streamed = mutableListOf<PageItem>()
+        val result = reader(transport, race = 1, s = settings.copy(model = "gemini-flash-lite-latest"))
+            .read(page(), SourceLang.KO) { streamed += it }
+        val clean = listOf("How are you feeling?", "Over here!", "I'm fine.")
+        assertEquals(clean, streamed.map { it.en })
+        assertEquals(clean, result.map { it.en })
+        assertEquals("지금\n기분이\n어때?", result.first().src)
+        assertEquals(clean.map { "— $it" }, StoryContext.snapshot())
+        assertEquals("gemini-flash-lite-latest", transport.calls.single().first)
+    }
+
+    @Test
+    fun `unsubstantiated lines and revised readings of one box stay out of speech and memory`() = runBlocking {
+        val box = listOf(100, 200, 300, 400)
+        val text = reply(
+            item(box, "speech", "", "", "Invented."),
+            item(box, "speech", "", "…", "A whole new sentence!"),
+            item(box, "speech", "", "안녕", "안녕"),
+            item(box, "speech", "", "안녕", "null").put("en", JSONObject.NULL),
+            item(box, "speech", "", "안녕", "Hello!"),
+            item(listOf(102, 200, 302, 400), "speech", "", "안녕!", "Hi!"),
+            // A different balloon can legitimately repeat the same words.
+            item(listOf(400, 200, 600, 400), "speech", "", "안녕", "Hello!"),
+        )
+        val transport = FakeTransport { _, _, delta -> streamOut(text, delta, size = 2) }
+        val seen = mutableListOf<String>()
+        val result = reader(transport, race = 1).read(page(), SourceLang.KO) { seen += it.en }
+        assertEquals(listOf("Hello!", "Hello!"), seen)
+        assertEquals(seen, result.map { it.en })
+        assertEquals(seen.map { "— $it" }, StoryContext.snapshot())
+    }
+
+    @Test
     fun `a line break copied from the source's columns is set as a space`() {
         val item = toItem(
             listOf(100, 400, 250, 460), "narration", "放課後の屋上。\n二人だけの衝突。",

@@ -2,56 +2,58 @@ package app.mangalens.ui
 
 import android.content.Context
 import android.os.Build
-import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.BasicAlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,47 +62,39 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.LineBreak
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import app.mangalens.R
 import app.mangalens.capture.ScreenCaptureService
 import app.mangalens.overlay.LetteringHost
-import app.mangalens.scroll.AutoScrollHost
 import app.mangalens.overlay.OverlayStrength
+import app.mangalens.scroll.AutoScrollHost
 import app.mangalens.settings.AppSettings
 import app.mangalens.settings.CaptureMode
 import app.mangalens.settings.SettingsRepository
+import app.mangalens.settings.SourceLang
 import app.mangalens.translate.LlmHttp
 import app.mangalens.update.UpdateChecker
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 /** Everything the home screen shows, as plain values; see [HomeContent]. */
@@ -208,7 +202,7 @@ internal fun HomeScreen(
         onPauseOrDispose { }
     }
 
-    // One anonymous check per app open; a sticker only when a newer release exists.
+    // One anonymous check per app open; show an icon only when a newer release exists.
     var update by remember { mutableStateOf<UpdateChecker.Update?>(null) }
     val versionName = remember {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
@@ -277,7 +271,7 @@ internal fun HomeContent(
     tweaksRequests: Int = 0,
     tweaksTarget: TweaksTarget = TweaksTarget.TOP,
 ) {
-    val pop = LocalPop.current
+    val palette = LocalPalette.current
     val reduced = LocalReducedMotion.current
     var page by rememberSaveable { mutableStateOf(Page.HOME) }
     var target by rememberSaveable { mutableStateOf(TweaksTarget.TOP) }
@@ -308,30 +302,16 @@ internal fun HomeContent(
     LaunchedEffect(state.running) { if (state.running) setupOpen = false }
     val stage = homeStage(loaded, state.running, state.paused, state.overlayGranted, aiReady, setupOpen)
 
-    // BOOP! on the edge into running — never when the screen opens on a running session.
-    var sfx by remember { mutableStateOf<SfxShot?>(null) }
-    var lastRunning by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(state.running, loaded) {
-        if (!loaded) return@LaunchedEffect
-        if (lastRunning == false && state.running) sfx = SfxShot(SfxKind.BOOP)
-        lastRunning = state.running
-    }
     // One tip index for every stage, so a stage change never snaps back
     // to the first tip; a new mode starts its own list from the top.
     var tipIndex by rememberSaveable(settings?.mode) { mutableIntStateOf(0) }
 
-    // The sticker already buzzed CONFIRM for the tap.
-    val onAllSet = {
-        sfx = SfxShot(SfxKind.KAPOW)
-        setupOpen = false
-    }
+    val onAllSet = { setupOpen = false }
 
     Box(
         Modifier
             .fillMaxSize()
-            .background(pop.paper)
-            .halftone(pop.dots, DotCorner.TopEnd, maxDot = pop.dotMax)
-            .halftone(pop.dots, DotCorner.BottomStart, maxDot = pop.dotMax)
+            .background(palette.paper)
     ) {
         if (settings == null) return@Box
         AnimatedContent(
@@ -340,20 +320,17 @@ internal fun HomeContent(
                 when {
                     reduced -> EnterTransition.None togetherWith ExitTransition.None
                     targetState == Page.TWEAKS ->
-                        (slideInVertically(tween(260)) { it } + fadeIn(tween(220))) togetherWith fadeOut(tween(180))
-                    else -> fadeIn(tween(220)) togetherWith (slideOutVertically(tween(260)) { it } + fadeOut(tween(180)))
+                        (slideInVertically(tween(220)) { it / 14 } + fadeIn(tween(220))) togetherWith fadeOut(tween(180))
+                    else -> fadeIn(tween(220)) togetherWith (slideOutVertically(tween(180)) { it / 14 } + fadeOut(tween(180)))
                 }.apply { targetContentZIndex = if (targetState == Page.TWEAKS) 1f else 0f }
             },
             label = "page",
         ) { p ->
             when (p) {
-                // Dots only at the bottom here: behind the header they sat
-                // under the title and subtitle and made the small text noisy.
                 Page.TWEAKS -> Box(
                     Modifier
                         .fillMaxSize()
-                        .background(pop.paper)
-                        .halftone(pop.dots, DotCorner.BottomStart, maxDot = pop.dotMax)
+                        .background(palette.paper)
                 ) {
                     TweaksPage(
                         settings = settings,
@@ -373,7 +350,7 @@ internal fun HomeContent(
                     )
                 }
                 Page.HOME -> HomePage(
-                    state, settings, stage, aiReady, drafts, sayHi, actions, sfx,
+                    state, settings, stage, aiReady, drafts, sayHi, actions, sink,
                     tip = tipIndex,
                     onNextTip = { tipIndex++ },
                     onAllSet = onAllSet,
@@ -384,6 +361,8 @@ internal fun HomeContent(
     }
 }
 
+private enum class Popup { UPDATE, LANGUAGE, MODE }
+
 @Composable
 private fun HomePage(
     state: HomeUiState,
@@ -393,491 +372,336 @@ private fun HomePage(
     drafts: AiDrafts,
     sayHi: SayHi,
     actions: HomeActions,
-    sfx: SfxShot?,
+    sink: SettingsSink,
     tip: Int,
     onNextTip: () -> Unit,
     onAllSet: () -> Unit,
     openTweaks: (TweaksTarget) -> Unit,
 ) {
-    val reduced = LocalReducedMotion.current
     val uri = LocalUriHandler.current
-    var dialog by remember { mutableStateOf(false) }
+    var popup by rememberSaveable { mutableStateOf<Popup?>(null) }
     val browser = state.browserName ?: "your browser"
-    val summary = tweaksSummary(settings)
-
-    val tips = tipsFor(settings.mode)
-    val tipBalloon: @Composable () -> Unit = {
-        TipBalloon(tips, tip, onNextTip, fukiLook(stage))
-    }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val content = minOf(maxWidth, 520.dp) - 40.dp
-        val landscape = maxWidth > maxHeight * 1.2f && maxHeight < 600.dp
-        // The stage is 1.7 Fuki wide, room for the burst's longest spikes.
-        val diameter = if (landscape) minOf(maxHeight * 0.5f, 190.dp)
-        else minOf(content / 1.7f, maxHeight * 0.28f).coerceIn(150.dp, 230.dp)
-
-        val setup = stage == Stage.SETUP
-        AnimatedContent(
-            targetState = setup,
-            transitionSpec = {
-                if (reduced) EnterTransition.None togetherWith ExitTransition.None
-                else fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-            },
-            label = "setup",
-        ) { isSetup ->
-            if (isSetup) {
-                ScrollColumn {
-                    TopRow(state.update) { dialog = true }
-                    Spacer(Modifier.height(8.dp))
-                    SetupChecklist(
-                        settings = settings,
-                        drafts = drafts,
-                        sayHi = sayHi,
-                        overlayGranted = state.overlayGranted,
-                        aiReady = aiReady,
-                        solidOffered = state.solidOffered,
-                        solidLettering = state.solidLettering,
-                        browser = browser,
-                        onGrantOverlay = actions.onGrantOverlay,
-                        onOpenAiTweaks = { openTweaks(TweaksTarget.AI) },
-                        onOpenOtherAi = { openTweaks(TweaksTarget.OTHER_AI) },
-                        onTurnOnSolid = actions.onTurnOnSolid,
-                        onOpenAppInfo = actions.onOpenAppInfo,
-                        onAllSet = onAllSet,
-                    )
-                    Spacer(Modifier.height(20.dp))
-                    TweaksSticker(summary) { openTweaks(TweaksTarget.TOP) }
-                    Spacer(Modifier.height(24.dp))
-                }
-            } else if (landscape) {
-                Row(Modifier.fillMaxSize().safeDrawingPadding()) {
-                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        PlayFuki(stage, diameter, sfx, actions, state.startRefused)
-                    }
-                    Column(
-                        Modifier
-                            .weight(1.2f)
-                            .fillMaxHeight()
-                            .imePadding()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 20.dp)
-                    ) {
-                        TopRow(state.update) { dialog = true }
-                        PlayHeadline(stage, state.startRefused)
-                        Spacer(Modifier.height(8.dp))
-                        PlayBody(stage, state, settings, aiReady, browser, actions, openTweaks, tipBalloon)
-                        Spacer(Modifier.height(20.dp))
-                        TweaksSticker(summary) { openTweaks(TweaksTarget.TOP) }
-                        Spacer(Modifier.height(24.dp))
-                    }
-                }
+    val setup = stage == Stage.SETUP
+    val controlsScroll = key(setup) { rememberScrollState() }
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+        val wide = maxWidth >= 740.dp && maxHeight < maxWidth * 1.15f
+        val compact = maxHeight < 740.dp || LocalDensity.current.fontScale > 1.3f
+        val hero: @Composable () -> Unit = {
+            TopRow(state.update, tweaksSummary(settings), { popup = Popup.UPDATE }) { openTweaks(TweaksTarget.TOP) }
+            Spacer(Modifier.height(if (compact) 6.dp else 12.dp))
+            Seaside(if (compact || setup) 2.45f else 2.2f, animate = !state.running)
+        }
+        val controls: @Composable () -> Unit = {
+            if (setup) {
+                SetupChecklist(
+                    settings, drafts, sayHi, state.overlayGranted, aiReady, state.solidOffered,
+                    state.solidLettering, browser, actions.onGrantOverlay,
+                    { openTweaks(TweaksTarget.AI) }, { openTweaks(TweaksTarget.OTHER_AI) },
+                    actions.onTurnOnSolid, actions.onOpenAppInfo, onAllSet,
+                )
             } else {
-                FillingColumn {
-                    TopRow(state.update) { dialog = true }
-                    // The spare height goes a third above the headline and
-                    // the rest above Tweaks, so the stage sits mid-screen and
-                    // Tweaks sits low, where a thumb reaches it.
-                    Spacer(Modifier.weight(0.35f))
-                    PlayHeadline(stage, state.startRefused)
-                    Spacer(Modifier.height(8.dp))
-                    PlayFuki(stage, diameter, sfx, actions, state.startRefused, Modifier.align(Alignment.CenterHorizontally))
-                    Spacer(Modifier.height(8.dp))
-                    PlayBody(stage, state, settings, aiReady, browser, actions, openTweaks, tipBalloon)
-                    Spacer(Modifier.weight(0.65f))
-                    Spacer(Modifier.height(20.dp))
-                    TweaksSticker(summary) { openTweaks(TweaksTarget.TOP) }
-                    Spacer(Modifier.height(24.dp))
+                SessionActions(stage, state, settings, aiReady, browser, actions, openTweaks)
+                Spacer(Modifier.height(if (compact) 16.dp else 24.dp))
+                ReadingControls(settings, aiReady, { popup = Popup.LANGUAGE }, { popup = Popup.MODE }) {
+                    openTweaks(TweaksTarget.AI)
+                }
+                if (!wide) {
+                    Spacer(Modifier.height(18.dp))
+                    ReaderTip(settings.mode, tip, onNextTip)
                 }
             }
         }
-    }
-
-    val update = state.update
-    if (dialog && update != null) {
-        UpdateDialog(update, onDownload = {
-            dialog = false
-            uri.openUri(update.url)
-        }, onDismiss = { dialog = false })
-    }
-}
-
-@Composable
-private fun ScrollColumn(content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(Modifier.widthIn(max = 520.dp).fillMaxWidth(), content = content)
-    }
-}
-
-/**
- * A scrolling column at least as tall as the screen, so weighted spacers
- * inside it share out the spare height on a tall phone and shrink to
- * nothing when the content (or a large font) needs every pixel.
- */
-@Composable
-private fun FillingColumn(content: @Composable ColumnScope.() -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-        val viewport = maxHeight
-        Column(
-            Modifier
-                .fillMaxSize()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().heightIn(min = viewport), content = content)
-        }
-    }
-}
-
-@Composable
-private fun TopRow(update: UpdateChecker.Update?, onUpdate: () -> Unit) {
-    val pop = LocalPop.current
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-        MiniMark()
-        Spacer(Modifier.width(8.dp))
-        Text(
-            "MangaLens",
-            style = MaterialTheme.typography.titleLarge,
-            color = pop.ink,
-            modifier = Modifier.semantics { heading() },
-        )
-        Spacer(Modifier.weight(1f))
-        if (update != null) UpdateSticker(update, onUpdate)
-    }
-}
-
-@Composable
-private fun PlayHeadline(stage: Stage, startRefused: Boolean) {
-    val pop = LocalPop.current
-    val reduced = LocalReducedMotion.current
-    val text = when (stage) {
-        Stage.RUNNING -> "Reading along!"
-        Stage.PAUSED -> "Taking a nap."
-        else -> if (startRefused) "I can't read what I can't see!" else "Ready when you are!"
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val small = maxWidth < 360.dp
-        AnimatedContent(
-            targetState = text,
-            transitionSpec = {
-                if (reduced) EnterTransition.None togetherWith ExitTransition.None
-                else fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-            },
-            modifier = Modifier.fillMaxWidth(),
-            label = "headline",
-        ) { t ->
-            val base = MaterialTheme.typography.headlineLarge.copy(lineBreak = LineBreak.Heading)
-            Text(
-                t,
-                style = if (small) base.copy(fontSize = 34.sp, lineHeight = 38.sp) else base,
-                color = pop.ink,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().semantics { heading() },
-            )
-        }
-    }
-}
-
-/**
- * The one big button. Paused, a tap wakes Fuki up rather than stopping: a
- * napping face invites a poke, and a poke that ended the session would
- * also throw away the screen-share grant. Stop has its own sticker below.
- */
-@Composable
-private fun PlayFuki(
-    stage: Stage,
-    diameter: Dp,
-    sfx: SfxShot?,
-    actions: HomeActions,
-    refused: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    FukiStage(
-        stage = stage,
-        diameter = diameter,
-        sfx = sfx,
-        onClick = {
-            when (stage) {
-                Stage.READY -> actions.onStart()
-                Stage.RUNNING -> actions.onStop()
-                Stage.PAUSED -> actions.onTogglePause()
-                else -> Unit
+        if (wide) {
+            Row(Modifier.widthIn(max = 1100.dp).fillMaxSize().align(Alignment.TopCenter)
+                .padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
+                    hero()
+                    if (!setup) {
+                        Spacer(Modifier.height(16.dp))
+                        ReaderTip(settings.mode, tip, onNextTip)
+                    }
+                }
+                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(controlsScroll).padding(vertical = 24.dp)) { controls() }
             }
-        },
-        modifier = modifier,
-        worried = stage == Stage.READY && refused,
+        } else {
+            Column(
+                Modifier.widthIn(max = 580.dp).fillMaxSize().align(Alignment.TopCenter)
+                    .verticalScroll(controlsScroll).padding(horizontal = 20.dp).padding(bottom = 28.dp),
+            ) {
+                hero()
+                Spacer(Modifier.height(if (compact) 18.dp else 24.dp))
+                controls()
+            }
+        }
+    }
+
+    val close = { popup = null }
+    when (popup) {
+        Popup.UPDATE -> state.update?.let { update ->
+            UpdateDialog(update, onDownload = { close(); uri.openUri(update.url) }, onDismiss = close)
+        }
+        Popup.LANGUAGE -> ChoiceSheet(
+            "Page language", SourceLang.entries, settings.sourceLang, { it.label() },
+            { if (it == SourceLang.AUTO) "Detect each page" else "Translate to English" },
+            { sink.setSourceLang(it); close() }, close,
+        )
+        Popup.MODE -> ChoiceSheet(
+            "Reading mode", CaptureMode.entries, settings.mode, { it.label() },
+            { if (it == CaptureMode.AUTO) "Translate when scrolling stops." else "Tap the cat to translate a page." },
+            { sink.setMode(it); close() }, close,
+        )
+        null -> Unit
+    }
+}
+
+private fun SourceLang.label(): String = when (this) {
+    SourceLang.KO -> "Korean"
+    SourceLang.JA -> "Japanese"
+    SourceLang.ZH -> "Chinese"
+    SourceLang.AUTO -> "Auto"
+}
+
+private fun CaptureMode.label() = if (this == CaptureMode.AUTO) "Hands-free" else "Tap to translate"
+
+@Composable
+private fun TopRow(update: UpdateChecker.Update?, summary: String, onUpdate: () -> Unit, onTweaks: () -> Unit) {
+    val p = LocalPalette.current
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
+        Image(painterResource(R.drawable.ic_fuki), null, Modifier.size(37.dp)
+            .background(Color(0xFF34499F), RoundedCornerShape(13.dp)).padding(2.dp))
+        Spacer(Modifier.width(10.dp))
+        Text("MangaLens", Modifier.weight(1f).semantics { heading() },
+            style = MaterialTheme.typography.titleLarge, color = p.ink)
+        if (update != null) {
+            IconButton(onClick = onUpdate) {
+                Box(Modifier.size(40.dp).background(p.sunsetWash, CircleShape), contentAlignment = Alignment.Center) {
+                    Glyph(R.drawable.ic_menu_download, p.sunset, 21.dp, "Update available " + update.version)
+                }
+            }
+        }
+        IconButton(onClick = onTweaks) {
+            Box(Modifier.size(40.dp).background(p.surface, CircleShape), contentAlignment = Alignment.Center) {
+                Glyph(R.drawable.ic_menu_tweaks, p.ink, 22.dp, "Tweaks: " + summary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Seaside(ratio: Float, animate: Boolean) {
+    // One brief glint when the reader opens. No ticking clock during capture.
+    val motion = animate && !LocalReducedMotion.current
+    val time = remember { Animatable(0f) }
+    LaunchedEffect(motion) {
+        if (motion) time.animateTo(1f, tween(1450)) else time.snapTo(1f)
+    }
+    Image(
+        painterResource(R.drawable.seaside), contentDescription = null,
+        modifier = Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(26.dp))
+            .drawWithCache {
+                val r = 7.dp.toPx()
+                val glint = Path().apply {
+                    moveTo(0f, -r)
+                    quadraticTo(0f, 0f, r * .8f, 0f)
+                    quadraticTo(0f, 0f, 0f, r)
+                    quadraticTo(0f, 0f, -r * .8f, 0f)
+                    quadraticTo(0f, 0f, 0f, -r)
+                    close()
+                }
+                val stars = listOf(Offset(.37f, .115f), Offset(.51f, .06f), Offset(.84f, .095f))
+                onDrawWithContent {
+                    drawContent()
+                    if (motion && time.value < 1f) {
+                        stars.forEachIndexed { index, point ->
+                            val amount = 1f - kotlin.math.abs(time.value - .27f - index * .23f) * 4f
+                            if (amount > 0f) translate(size.width * point.x, size.height * point.y) {
+                                scale(amount, pivot = Offset.Zero) { drawPath(glint, Color(0xFFFFE4B8), alpha = amount) }
+                            }
+                        }
+                    }
+                }
+            },
+        contentScale = ContentScale.Crop,
     )
 }
 
-/** The caption, the stage's buttons and the tip: everything under Fuki that changes with the stage. */
 @Composable
-private fun PlayBody(
-    stage: Stage,
-    state: HomeUiState,
-    settings: AppSettings,
-    aiReady: Boolean,
-    browser: String,
-    actions: HomeActions,
-    openTweaks: (TweaksTarget) -> Unit,
-    tipBalloon: @Composable () -> Unit,
+private fun SessionActions(
+    stage: Stage, state: HomeUiState, settings: AppSettings, aiReady: Boolean, browser: String,
+    actions: HomeActions, openTweaks: (TweaksTarget) -> Unit,
 ) {
-    val pop = LocalPop.current
-    val reduced = LocalReducedMotion.current
-    val handsFree = settings.mode == CaptureMode.AUTO
-    AnimatedContent(
-        targetState = stage,
-        transitionSpec = {
-            if (reduced) EnterTransition.None togetherWith ExitTransition.None
-            else fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-        },
-        label = "body",
-    ) { s ->
-        Column(Modifier.fillMaxWidth()) {
-            val caption = when (s) {
-                Stage.RUNNING ->
-                    if (handsFree) "Scroll in $browser. When you stop, I translate. Tap the $MARK bubble to pause; hold it for more."
-                    else "Open a page in $browser, then tap the $MARK bubble to translate it. Hold it for more."
-                Stage.PAUSED -> "I'm napping. Tap me to wake up, or tap the $MARK bubble in $browser."
-                else ->
-                    if (state.startRefused) "⚠ Tap GO again and allow screen sharing. If Android offers a choice, pick “Entire screen”."
-                    else "Tap GO and allow screen sharing, then hop into $browser. When you stop scrolling, I letter the English right over the bubbles."
-            }
-            val refused = s == Stage.READY && state.startRefused
-            Text(
-                caption,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (refused) pop.punchText else pop.inkSoft,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            val openLabel = if (state.browserName != null) "Open ${state.browserName} ↗" else "Open my browser ↗"
-            when (s) {
-                Stage.RUNNING -> {
-                    if (!aiReady) {
-                        Spacer(Modifier.height(16.dp))
-                        StickerButton(
-                            "⚠ No AI key, so I can't translate. Add one →",
-                            { openTweaks(TweaksTarget.AI) },
-                            style = StickerStyle.Warn,
-                        )
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    StickerButton(openLabel, actions.onOpenBrowser, height = 64.dp)
-                }
-                // Napping Fuki is the wake button, so nothing here is zap.
-                Stage.PAUSED -> {
-                    Spacer(Modifier.height(16.dp))
-                    StickerButton(openLabel, actions.onOpenBrowser, style = StickerStyle.Surface)
-                    Spacer(Modifier.height(12.dp))
-                    StickerButton("Stop translating", actions.onStop, style = StickerStyle.Surface)
-                }
-                else -> Unit
-            }
-            Spacer(Modifier.height(16.dp))
-            tipBalloon()
+    val p = LocalPalette.current
+    val running = stage == Stage.RUNNING
+    val paused = stage == Stage.PAUSED
+    val refused = state.startRefused && stage == Stage.READY
+    val title = when {
+        running -> "Translating"
+        paused -> "Reading paused"
+        refused -> "Share your screen"
+        else -> "Ready to read?"
+    }
+    val caption = when {
+        running && settings.mode == CaptureMode.MANUAL -> "Tap the floating cat to translate a page. Hold it for more controls."
+        running -> "Stop scrolling to translate. Tap the cat to pause, or hold it for more controls."
+        paused -> "Your place is safe. Resume here or tap the sleeping cat on your page."
+        refused -> "Try again and choose “Entire screen” so MangaLens can see the page."
+        else -> "Share your screen, then open a manga in " + browser + ". English will appear over the original text."
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f, fill = false).semantics { heading(); liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.headlineLarge, color = p.ink)
+        Spacer(Modifier.width(10.dp))
+        if (running) Box(Modifier.size(18.dp).background(p.seaWash, CircleShape).padding(5.dp).background(p.sea, CircleShape))
+        else Glyph(if (paused) R.drawable.ic_menu_moon else R.drawable.ic_menu_spark,
+            if (paused) p.accent else Color(0xFFFF805F), 27.dp)
+    }
+    Spacer(Modifier.height(8.dp))
+    Text(caption, style = MaterialTheme.typography.bodyLarge, color = if (refused) p.danger else p.inkSoft)
+    Spacer(Modifier.height(20.dp))
+    if (paused || running) {
+        if (!aiReady) {
+            ActionButton("Add an AI key", { openTweaks(TweaksTarget.AI) }, style = ActionStyle.Warn)
+            Spacer(Modifier.height(10.dp))
+        }
+        ActionButton(if (paused) "Resume translation" else "Open " + (state.browserName ?: "browser"),
+            if (paused) actions.onTogglePause else actions.onOpenBrowser,
+            icon = if (paused) R.drawable.ic_menu_play else R.drawable.ic_menu_browser)
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ActionButton(if (paused) "Browser" else "Pause",
+                if (paused) actions.onOpenBrowser else actions.onTogglePause,
+                Modifier.weight(1f), ActionStyle.Surface, 50.dp,
+                icon = if (paused) R.drawable.ic_menu_browser else R.drawable.ic_menu_pause)
+            ActionButton("Stop", actions.onStop, Modifier.weight(1f), ActionStyle.Warn, 50.dp,
+                icon = R.drawable.ic_menu_stop, contentDescription = "Stop translating")
+        }
+    } else {
+        ActionButton(if (refused) "Try again" else "Start translating", actions.onStart, height = 60.dp,
+            icon = R.drawable.ic_menu_play)
+    }
+}
+
+@Composable
+internal fun IconBadge(icon: Int, fill: Color, fg: Color, size: Dp = 38.dp) {
+    Box(Modifier.size(size).background(fill, RoundedCornerShape(size * .34f)), contentAlignment = Alignment.Center) {
+        Glyph(icon, fg, size * .55f)
+    }
+}
+
+@Composable
+private fun ReadingControls(
+    settings: AppSettings, aiReady: Boolean, language: () -> Unit, mode: () -> Unit, ai: () -> Unit,
+) {
+    val p = LocalPalette.current
+    ReaderSurface(Modifier.fillMaxWidth()) {
+        Column {
+            ControlRow(R.drawable.ic_menu_language, p.indigoWash, p.indigo, "Page language",
+                settings.sourceLang.label(), language)
+            HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = p.line)
+            ControlRow(if (settings.mode == CaptureMode.AUTO) R.drawable.ic_menu_hands_free else R.drawable.ic_menu_tap,
+                p.sunsetWash, p.sunset, "Reading mode", settings.mode.label(), mode)
+            HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = p.line)
+            ControlRow(R.drawable.ic_menu_cloud, p.seaWash, p.sea, "Translator",
+                if (aiReady) LlmHttp.providerLabel(settings) else "Set up", ai)
         }
     }
 }
 
-/**
- * Fuki's tips, one at a time; a tap shows the next. A small Fuki sits at
- * the balloon's tail so the tip is plainly Fuki talking, and the balloon
- * sinks into its shadow when tapped, like any other sticker.
- */
 @Composable
-private fun TipBalloon(tips: List<String>, index: Int, onNext: () -> Unit, look: FukiLook) {
-    val pop = LocalPop.current
-    val reduced = LocalReducedMotion.current
-    val view = LocalView.current
-    val interaction = remember { MutableInteractionSource() }
-    val sink = rememberSink(interaction)
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "Next tip") {
-                view.buzz(Buzz.TICK)
-                onNext()
+private fun ControlRow(icon: Int, bg: Color, fg: Color, label: String, value: String, action: () -> Unit) {
+    val p = LocalPalette.current
+    BoxWithConstraints(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = action)) {
+        val stack = maxWidth < 340.dp || LocalDensity.current.fontScale > 1.12f
+        Row(Modifier.fillMaxWidth().heightIn(min = 67.dp).padding(horizontal = 15.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(icon, bg, fg)
+            Spacer(Modifier.width(13.dp))
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.titleMedium, color = p.ink)
+                if (stack) Text(value, style = MaterialTheme.typography.bodyMedium, color = p.inkSoft)
             }
-            .semantics { liveRegion = LiveRegionMode.Polite },
+            if (!stack) Text(value, style = MaterialTheme.typography.titleSmall, color = p.inkSoft)
+            Spacer(Modifier.width(7.dp))
+            Glyph(R.drawable.ic_menu_right, p.stroke, 17.dp)
+        }
+    }
+}
+
+@Composable
+private fun ReaderTip(mode: CaptureMode, index: Int, next: () -> Unit) {
+    val p = LocalPalette.current
+    val tips = tipsFor(mode)
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+            .clickable(onClickLabel = "Next tip", role = Role.Button, onClick = next)
+            .heightIn(min = 56.dp).padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FukiAvatar(look)
-        Spacer(Modifier.width(2.dp))
-        SpeechBalloon(
-            pop.zapSoft,
-            Modifier.weight(1f),
-            tail = Tail.Start,
-            tailAt = 0.5f,
-            strokeColor = pop.zapSoftStroke,
-            sunk = { sink.value },
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AnimatedContent(
-                    targetState = index,
-                    transitionSpec = {
-                        if (reduced) EnterTransition.None togetherWith ExitTransition.None
-                        else (fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 4 }) togetherWith fadeOut(tween(120))
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = "tip",
-                ) { i ->
-                    Text(tips[i % tips.size], style = MaterialTheme.typography.bodyLarge, color = pop.ink)
-                }
-                Spacer(Modifier.width(8.dp))
-                Text("›", style = MaterialTheme.typography.titleLarge, color = pop.punchText, modifier = Modifier.clearAndSetSemantics { })
-            }
-        }
+        Glyph(R.drawable.ic_menu_book, p.indigo, 21.dp)
+        Spacer(Modifier.width(12.dp))
+        Text(tips[index % tips.size], Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodyMedium, color = p.inkSoft)
+        Spacer(Modifier.width(8.dp))
+        Glyph(R.drawable.ic_menu_arrow, p.indigo, 19.dp)
     }
 }
 
-/** The door to every setting, with the three that matter most summed up on it. */
 @Composable
-internal fun TweaksSticker(summary: String, onClick: () -> Unit) {
-    val pop = LocalPop.current
-    val interaction = remember { MutableInteractionSource() }
-    val sink = rememberSink(interaction)
-    PopSurface(Modifier.fillMaxWidth(), RoundedCornerShape(20.dp), color = pop.surface, sunk = { sink.value }) {
-        Row(
-            Modifier
-                .clickable(interaction, indication = null, role = Role.Button, onClick = onClick)
-                .clearAndSetSemantics { contentDescription = "Tweaks: $summary" }
-                .heightIn(min = 64.dp)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Filled.Settings, contentDescription = null, tint = pop.ink, modifier = Modifier.size(24.dp))
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text("Tweaks", style = MaterialTheme.typography.titleMedium, color = pop.ink)
-                Text(summary, style = MaterialTheme.typography.bodyMedium, color = pop.inkSoft)
+private fun <T> ChoiceSheet(
+    title: String, options: List<T>, selected: T, label: (T) -> String, sub: (T) -> String,
+    pick: (T) -> Unit, close: () -> Unit,
+) {
+    val p = LocalPalette.current
+    Dialog(onDismissRequest = close) {
+        ReaderSurface(Modifier.padding(horizontal = 12.dp).widthIn(max = 440.dp).fillMaxWidth()) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                Text(title, Modifier.padding(8.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge, color = p.ink)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    options.forEach { option ->
+                        val active = option == selected
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                            .background(if (active) p.indigoWash else p.surface)
+                            .selectable(active, role = Role.RadioButton) { pick(option) }.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(label(option), color = p.ink, style = MaterialTheme.typography.titleMedium)
+                                Text(sub(option), color = p.inkSoft, style = MaterialTheme.typography.bodyMedium)
+                            }
+                            if (active) Icon(Icons.Filled.Check, null, tint = p.indigo)
+                        }
+                    }
+                }
+                TextLink("Cancel", close, Modifier.align(Alignment.End))
             }
-            Spacer(Modifier.width(8.dp))
-            Text("›", style = MaterialTheme.typography.titleLarge, color = pop.ink)
         }
     }
 }
 
-/** The body of the update dialog, a sticker card like everything else, with a NEW! burst slapped on its corner. */
 @Composable
 internal fun UpdateDialogCard(update: UpdateChecker.Update, onDownload: () -> Unit, onLater: () -> Unit) {
-    val pop = LocalPop.current
-    Box {
-        PopSurface(Modifier.fillMaxWidth(), RoundedCornerShape(20.dp), color = pop.surface) {
-            Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 8.dp)) {
-                Text(
-                    "MangaLens ${update.version} is out!",
-                    style = MaterialTheme.typography.titleLarge.copy(lineBreak = LineBreak.Heading),
-                    color = pop.ink,
-                    modifier = Modifier.padding(end = 40.dp).semantics { heading() },
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    when {
-                        update.requiresReinstall ->
-                            "This install can't update in place. Write down your API key, download the APK, uninstall MangaLens, then install the new one. Your API key will be cleared."
-                        update.legacyBridge ->
-                            "This one-time bridge APK keeps your data while moving 0.9.1 to the private release key."
-                        else -> "A fresh version is ready. Tap Download; Android asks before installing anything."
-                    },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = pop.ink,
-                )
-                Spacer(Modifier.height(20.dp))
-                StickerButton("Download", onDownload)
-                TextLink("Later", onLater, Modifier.align(Alignment.CenterHorizontally))
-            }
+    val p = LocalPalette.current
+    ReaderSurface(Modifier.padding(horizontal = 12.dp).fillMaxWidth()) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(22.dp)) {
+            IconBadge(R.drawable.ic_menu_download, p.indigoWash, p.indigo, 48.dp)
+            Spacer(Modifier.height(16.dp))
+            Text("MangaLens " + update.version + " is ready", Modifier.semantics { heading() },
+                style = MaterialTheme.typography.headlineSmall, color = p.ink)
+            Spacer(Modifier.height(8.dp))
+            Text(when {
+                update.requiresReinstall -> "Save your API key and settings first. This older version requires a reinstall, which clears your data."
+                update.legacyBridge -> "Use this one-time update to keep your data and switch to the official signing key."
+                else -> "Open the download and choose Update. Your settings and API keys stay in place."
+            }, color = p.inkSoft, style = MaterialTheme.typography.bodyLarge)
+            Spacer(Modifier.height(20.dp))
+            ActionButton("Download", onDownload)
+            TextLink("Later", onLater, Modifier.align(Alignment.CenterHorizontally))
         }
-        NewBurst(Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-26).dp))
     }
 }
 
-/** A small yellow starburst with "NEW!" on it, slapped on the dialog's corner like a price sticker. */
-@Composable
-private fun NewBurst(modifier: Modifier = Modifier) {
-    val pop = LocalPop.current
-    val glyph = with(LocalDensity.current) { 15.dp.toSp() }
-    Box(
-        modifier
-            .size(72.dp)
-            .graphicsLayer { rotationZ = 8f }
-            .clearAndSetSemantics { }
-            .drawWithCache {
-                val c = Offset(size.width / 2f, size.height / 2f)
-                val rp = size.minDimension / 2f
-                // Even spikes here: at badge size the big burst's wobble
-                // reads as a crumpled scrap rather than a POW.
-                val path = Path().apply {
-                    for (k in 0 until 24) {
-                        val a = (k * 15f - 90f) * PI.toFloat() / 180f
-                        val r = if (k % 2 == 0) 0.96f * rp else 0.72f * rp
-                        val x = c.x + cos(a) * r
-                        val y = c.y + sin(a) * r
-                        if (k == 0) moveTo(x, y) else lineTo(x, y)
-                    }
-                    close()
-                }
-                val drop = Offset(2.dp.toPx(), 3.dp.toPx())
-                val stroke = Stroke(2.5.dp.toPx(), join = StrokeJoin.Round)
-                onDrawBehind {
-                    translate(drop.x, drop.y) { drawPath(path, pop.shadow) }
-                    drawPath(path, pop.zap)
-                    drawPath(path, pop.faceInk, style = stroke)
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            "NEW!",
-            fontFamily = ComicNeue,
-            fontWeight = FontWeight.Bold,
-            fontSize = glyph,
-            lineHeight = glyph,
-            color = pop.onZap,
-        )
-    }
-}
-
-/**
- * The update dialog. It draws its own scrim: the platform's black dim
- * turned yellow Fuki and the red burst a muddy brown behind the card, so in
- * the light the page washes out to paper instead.
- */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UpdateDialog(update: UpdateChecker.Update, onDownload: () -> Unit, onDismiss: () -> Unit) {
-    val pop = LocalPop.current
-    BasicAlertDialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        SideEffect {
-            window?.setDimAmount(0f)
-            window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        }
-        val scrim = if (pop.dark) Color.Black.copy(alpha = 0.55f) else pop.paper.copy(alpha = 0.8f)
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(scrim)
-                .clickable(remember { MutableInteractionSource() }, indication = null, onClickLabel = "Close", onClick = onDismiss)
-                .safeDrawingPadding()
-                .padding(horizontal = 24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            // Taps on the card itself must not fall through to the scrim.
-            Box(Modifier.widthIn(max = 480.dp).pointerInput(Unit) { detectTapGestures { } }) {
-                UpdateDialogCard(update, onDownload, onDismiss)
-            }
-        }
-    }
+    Dialog(onDismissRequest = onDismiss) { UpdateDialogCard(update, onDownload, onDismiss) }
 }

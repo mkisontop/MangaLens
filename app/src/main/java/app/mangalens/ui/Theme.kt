@@ -15,104 +15,45 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mangalens.R
 import kotlin.math.pow
 
-/**
- * The POP! palette: cream newsprint, ink outlines and two loud colours.
- * Zap (yellow) always marks the next thing to do and Punch (red) marks what
- * is active or selected, so a reader learns the screen by colour alone.
- *
- * [faceInk] and [sleepBody] are the same in both themes on purpose: Fuki's
- * face is drawn on a yellow, red or cream body in either theme, and ink
- * that followed the theme would turn cream in the dark and vanish into the
- * yellow.
- */
+/** Colours shared by the reader, setup and settings. The manga typeface is separate. */
 @Immutable
-internal data class PopColors(
-    val paper: Color,
-    val surface: Color,
-    val surfaceHi: Color,
-    val ink: Color,
-    val inkSoft: Color,
-    val punch: Color,
-    val onPunch: Color,
-    val punchText: Color,
-    val zap: Color,
-    val onZap: Color,
-    val zapSoft: Color,
-    /**
-     * The outline of a [zapSoft] card: ink in the light, zap in the dark.
-     * A pale yellow fill says "done" or "tip" on cream paper, but any
-     * yellow-tinted fill on the dark paper turns olive; there the card keeps
-     * a plain fill and the yellow moves to its outline.
-     */
-    val zapSoftStroke: Color,
-    val stroke: Color,
-    val shadow: Color,
-    /** Outlines each hard shadow in the dark, where black on near-black would not read as depth. */
-    val shadowStroke: Color?,
-    val dots: Color,
-    /**
-     * The biggest Ben-Day dot. Smaller in the dark, where big red dots on
-     * near-black blur into a stain instead of reading as screentone.
-     */
-    val dotMax: Dp,
-    val faceInk: Color,
-    val sleepBody: Color,
+internal data class ReaderPalette(
+    val paper: Color, val surface: Color, val surfaceHi: Color,
+    val ink: Color, val inkSoft: Color,
+    val accent: Color, val onAccent: Color, val danger: Color,
+    val peach: Color, val onPeach: Color, val indigoWash: Color,
+    val indigo: Color, val stroke: Color, val line: Color,
+    val sea: Color, val seaWash: Color, val sunset: Color, val sunsetWash: Color,
     val dark: Boolean,
 )
 
-internal val LightPop = PopColors(
-    paper = Color(0xFFFFF4DC),
-    surface = Color(0xFFFFFBF0),
-    surfaceHi = Color(0xFFF6E7C3),
-    ink = Color(0xFF1C1424),
-    inkSoft = Color(0xFF5A4B5E),
-    punch = Color(0xFFD92B17),
-    onPunch = Color(0xFFFFFFFF),
-    punchText = Color(0xFFB81F0F),
-    zap = Color(0xFFFFCC1A),
-    onZap = Color(0xFF1C1424),
-    zapSoft = Color(0xFFFFEFB0),
-    zapSoftStroke = Color(0xFF1C1424),
-    stroke = Color(0xFF1C1424),
-    shadow = Color(0xFF1C1424),
-    shadowStroke = null,
-    dots = Color(0xFFD92B17).copy(alpha = 0.16f),
-    dotMax = 4.5.dp,
-    faceInk = Color(0xFF1C1424),
-    sleepBody = Color(0xFFEFE4CC),
+internal val LightPalette = ReaderPalette(
+    paper = Color(0xFFF5F6FC), surface = Color.White, surfaceHi = Color(0xFFE9ECF7),
+    ink = Color(0xFF151C3B), inkSoft = Color(0xFF555F79),
+    accent = Color(0xFF465ACC), onAccent = Color.White, danger = Color(0xFFB32C38),
+    peach = Color(0xFFFFB78F), onPeach = Color(0xFF291937), indigoWash = Color(0xFFE7EBFF),
+    indigo = Color(0xFF4153B6), stroke = Color(0xFF7984A2), line = Color(0xFFDFE3F1),
+    sea = Color(0xFF087461), seaWash = Color(0xFFD9F6EE),
+    sunset = Color(0xFFAB462A), sunsetWash = Color(0xFFFFE9DF),
     dark = false,
 )
 
-internal val DarkPop = PopColors(
-    paper = Color(0xFF15101A),
-    surface = Color(0xFF221A29),
-    surfaceHi = Color(0xFF2E2436),
-    ink = Color(0xFFFFF4DC),
-    inkSoft = Color(0xFFCDBFCF),
-    punch = Color(0xFFFF5A43),
-    onPunch = Color(0xFF1C1424),
-    punchText = Color(0xFFFF8A77),
-    zap = Color(0xFFFFD233),
-    onZap = Color(0xFF1C1424),
-    zapSoft = Color(0xFF2B2233),
-    zapSoftStroke = Color(0xFFFFD233),
-    stroke = Color(0xFFF2E6CC),
-    shadow = Color(0xFF000000),
-    shadowStroke = Color(0xFFF2E6CC).copy(alpha = 0.28f),
-    dots = Color(0xFFFF5A43).copy(alpha = 0.32f),
-    dotMax = 3.5.dp,
-    faceInk = Color(0xFF1C1424),
-    sleepBody = Color(0xFFEFE4CC),
+internal val DarkPalette = ReaderPalette(
+    paper = Color(0xFF101426), surface = Color(0xFF1B2139), surfaceHi = Color(0xFF282F4C),
+    ink = Color(0xFFF4F5FF), inkSoft = Color(0xFFB9C1D9),
+    accent = Color(0xFFA8B7FF), onAccent = Color(0xFF111940), danger = Color(0xFFFFA99F),
+    peach = Color(0xFFFFB997), onPeach = Color(0xFF291937), indigoWash = Color(0xFF29335C),
+    indigo = Color(0xFFA9B9FF), stroke = Color(0xFF8794B6), line = Color(0xFF323A57),
+    sea = Color(0xFF86E7CE), seaWash = Color(0xFF153D40),
+    sunset = Color(0xFFFFB69B), sunsetWash = Color(0xFF452F39),
     dark = true,
 )
 
-internal val LocalPop = staticCompositionLocalOf { LightPop }
+internal val LocalPalette = staticCompositionLocalOf { LightPalette }
 
 /**
  * True when the system's "Remove animations" is on. Compose already scales
@@ -128,52 +69,48 @@ internal val ComicNeue = FontFamily(
     Font(R.font.comic_neue_bold_italic, FontWeight.Bold, FontStyle.Italic),
 )
 
-private fun comic(size: Int, line: Int, bold: Boolean, spacing: Float = 0f) = TextStyle(
-    fontFamily = ComicNeue,
-    fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-    fontSize = size.sp,
-    lineHeight = line.sp,
-    letterSpacing = spacing.sp,
+private val Jakarta = FontFamily(
+    Font(R.font.jakarta_regular),
+    Font(R.font.jakarta_semibold, FontWeight.SemiBold),
+    Font(R.font.jakarta_bold, FontWeight.ExtraBold),
 )
 
-/**
- * Comic Neue everywhere, bold for anything a reader acts on. Nothing is
- * smaller than 14sp: the smallest slots repeat [Typography.bodyMedium]
- * and [Typography.labelMedium] so no component falls back to a size the
- * rest of the app never uses.
- */
-internal val PopTypography = Typography(
-    displayLarge = comic(48, 52, bold = true, spacing = -0.5f),
-    displayMedium = comic(44, 48, bold = true, spacing = -0.5f),
-    displaySmall = comic(40, 44, bold = true, spacing = -0.5f),
-    headlineLarge = comic(40, 44, bold = true, spacing = -0.5f),
-    headlineMedium = comic(32, 36, bold = true),
-    headlineSmall = comic(28, 32, bold = true),
-    titleLarge = comic(22, 28, bold = true),
-    titleMedium = comic(18, 22, bold = true),
-    titleSmall = comic(16, 20, bold = true),
-    bodyLarge = comic(16, 22, bold = false),
-    bodyMedium = comic(14, 20, bold = false),
-    bodySmall = comic(14, 20, bold = false),
-    labelLarge = comic(18, 22, bold = true),
-    labelMedium = comic(14, 18, bold = true, spacing = 0.2f),
-    labelSmall = comic(14, 18, bold = true, spacing = 0.2f),
+private fun uiText(size: Int, line: Int, weight: FontWeight = FontWeight.Normal, spacing: Float = 0f) =
+    TextStyle(fontFamily = Jakarta, fontWeight = weight, fontSize = size.sp,
+        lineHeight = line.sp, letterSpacing = spacing.sp)
+
+internal val ReaderTypography = Typography(
+    displayLarge = uiText(48, 56, FontWeight.ExtraBold, -1.6f),
+    displayMedium = uiText(42, 50, FontWeight.ExtraBold, -1.4f),
+    displaySmall = uiText(36, 44, FontWeight.ExtraBold, -1.2f),
+    headlineLarge = uiText(32, 40, FontWeight.ExtraBold, -1f),
+    headlineMedium = uiText(28, 36, FontWeight.ExtraBold, -.8f),
+    headlineSmall = uiText(24, 31, FontWeight.ExtraBold, -.6f),
+    titleLarge = uiText(20, 26, FontWeight.ExtraBold, -.45f),
+    titleMedium = uiText(16, 22, FontWeight.SemiBold, -.2f),
+    titleSmall = uiText(14, 20, FontWeight.SemiBold),
+    bodyLarge = uiText(15, 23),
+    bodyMedium = uiText(14, 21),
+    bodySmall = uiText(13, 19),
+    labelLarge = uiText(16, 22, FontWeight.ExtraBold, -.15f),
+    labelMedium = uiText(13, 18, FontWeight.SemiBold),
+    labelSmall = uiText(11, 16, FontWeight.ExtraBold, .7f),
 )
 
 /** Secrets, model ids and URLs: a monospace face makes a pasted key easy to check at a glance. */
 internal val MonoStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 20.sp)
 
-private fun schemeFor(p: PopColors) = (if (p.dark) darkColorScheme() else lightColorScheme()).copy(
-    primary = p.punch,
-    onPrimary = p.onPunch,
-    primaryContainer = p.zapSoft,
+private fun schemeFor(p: ReaderPalette) = (if (p.dark) darkColorScheme() else lightColorScheme()).copy(
+    primary = p.accent,
+    onPrimary = p.onAccent,
+    primaryContainer = p.indigoWash,
     onPrimaryContainer = p.ink,
-    secondary = p.zap,
-    onSecondary = p.onZap,
-    secondaryContainer = p.zapSoft,
+    secondary = p.peach,
+    onSecondary = p.onPeach,
+    secondaryContainer = p.indigoWash,
     onSecondaryContainer = p.ink,
-    tertiary = p.zap,
-    onTertiary = p.onZap,
+    tertiary = p.sea,
+    onTertiary = p.seaWash,
     background = p.paper,
     onBackground = p.ink,
     surface = p.surface,
@@ -192,21 +129,16 @@ private fun schemeFor(p: PopColors) = (if (p.dark) darkColorScheme() else lightC
     inverseOnSurface = p.paper,
     outline = p.stroke,
     outlineVariant = p.inkSoft,
-    error = p.punchText,
+    error = p.danger,
     onError = p.paper,
     scrim = Color.Black.copy(alpha = 0.45f),
 )
 
-/**
- * The app theme. There is deliberately no dynamic (wallpaper) colour:
- * MangaLens's identity is its fixed yellow-on-red, and wallpaper colours
- * would fight it and break the contrast pairs the palette was checked for.
- */
 @Composable
 fun MangaLensTheme(content: @Composable () -> Unit) {
-    val pop = if (isSystemInDarkTheme()) DarkPop else LightPop
-    CompositionLocalProvider(LocalPop provides pop) {
-        MaterialTheme(colorScheme = schemeFor(pop), typography = PopTypography, content = content)
+    val palette = if (isSystemInDarkTheme()) DarkPalette else LightPalette
+    CompositionLocalProvider(LocalPalette provides palette) {
+        MaterialTheme(colorScheme = schemeFor(palette), typography = ReaderTypography, content = content)
     }
 }
 

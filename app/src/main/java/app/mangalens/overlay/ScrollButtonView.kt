@@ -6,14 +6,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.view.View
 
-/**
- * The auto-scroll buttons beside the 文A button, drawn in its style: a disc
- * with an ink rim and an ink glyph. [Glyph.SCROLL] (two chevrons pointing
- * down) starts auto-scroll and [Glyph.PAUSE] stops it, on the yellow of the
- * live 文A button; [Glyph.SLOWER] and [Glyph.FASTER] are smaller cream
- * discs, shown only while the page is moving. The glyphs are drawn, not
- * typed, so they look the same on every phone.
- */
+/** Compact, independent auto-scroll controls. The visible faces sit inside larger touch targets. */
 internal class ScrollButtonView(context: Context, glyph: Glyph) : View(context) {
 
     enum class Glyph { SCROLL, PAUSE, SLOWER, FASTER }
@@ -58,16 +51,29 @@ internal class ScrollButtonView(context: Context, glyph: Glyph) : View(context) 
         }
     }
 
+    override fun drawableStateChanged() {
+        super.drawableStateChanged()
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
-        val r = minOf(cx, cy) - dp(3f)
         val small = glyph == Glyph.SLOWER || glyph == Glyph.FASTER
-        canvas.drawCircle(cx, cy + dp(2f), r, shadowPaint)
-        fillPaint.color = if (small) CREAM else YELLOW
-        canvas.drawCircle(cx, cy, r, fillPaint)
-        canvas.drawCircle(cx, cy, r, rimPaint)
-        val u = r * 0.42f
+        val r = minOf(cx, cy) - dp(if (small) 8f else 6f)
+        val corner = r * .78f
+        val running = glyph == Glyph.PAUSE
+        val fg = if (running) INK else CREAM
+        inkPaint.color = fg
+        barPaint.color = fg
+        inkPaint.strokeWidth = dp(if (small) 1.9f else 2.2f)
+        rimPaint.color = if (running) INK else 0xFFD8E1FF.toInt()
+        rimPaint.strokeWidth = dp(1.25f)
+        fillPaint.color = if (isPressed) PRESSED else if (running) PEACH else INK
+        canvas.drawRoundRect(cx-r, cy-r + dp(1.5f), cx+r, cy+r + dp(1.5f), corner, corner, shadowPaint)
+        canvas.drawRoundRect(cx-r, cy-r, cx+r, cy+r, corner, corner, fillPaint)
+        canvas.drawRoundRect(cx-r, cy-r, cx+r, cy+r, corner, corner, rimPaint)
+        val u = r * .39f
         when (glyph) {
             Glyph.SCROLL -> {
                 // Two chevrons pointing down: the page moving on.
@@ -94,9 +100,10 @@ internal class ScrollButtonView(context: Context, glyph: Glyph) : View(context) 
     }
 
     companion object {
-        private const val YELLOW = 0xF2FFCC1A.toInt()
-        private const val CREAM = 0xF2FFF4DC.toInt()
-        private const val INK = 0xFF1C1424.toInt()
-        private const val SHADOW = 0x801C1424.toInt()
+        private const val PEACH = 0xFFFFAB89.toInt()
+        private const val PRESSED = 0xFF697AC4.toInt()
+        private const val CREAM = 0xFFF4F6FF.toInt()
+        private const val INK = 0xF51A2446.toInt()
+        private const val SHADOW = 0x58101939
     }
 }

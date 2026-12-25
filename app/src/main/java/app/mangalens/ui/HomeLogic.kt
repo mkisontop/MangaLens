@@ -74,7 +74,7 @@ internal fun friendlyTestFailure(cause: String, provider: String): String = when
     cause == "rate limited" ->
         "$provider says slow down: it's busy, or today's free quota is used up. Try again in a minute."
     cause == "model unavailable" || cause == "HTTP 404" ->
-        "That model isn't on your key. In Tweaks → More options, set the model back to Automatic."
+        "That model isn't on your key. In Tweaks → AI, choose Automatic."
     cause == "declined" -> "$provider declined my test line. Odd! Try again."
     cause.startsWith("HTTP 5") -> "$provider is having a moment. Try again shortly."
     cause == "timeout" -> "$provider took too long to answer. Try again?"
@@ -93,7 +93,7 @@ internal fun sayHiBlocker(s: AppSettings): String? = when {
     else -> "Paste your ${LlmHttp.providerLabel(s)} key above first, then test."
 }
 
-/** The one-line summary on the home screen's Tweaks sticker. */
+/** The one-line summary on the home screen's Tweaks button. */
 internal fun tweaksSummary(s: AppSettings): String {
     val lang = when (s.sourceLang) {
         SourceLang.AUTO -> "Auto language"
@@ -145,34 +145,22 @@ internal fun providerKeyHelp(provider: LlmProvider): ProviderKeyHelp = when (pro
 /** Where a new Gemini key is made; step 2 of setup sends the reader straight there. */
 internal const val GEMINI_KEY_URL = "https://aistudio.google.com/apikey"
 
-/**
- * The floating button's mark as copy writes it. A word joiner holds the
- * two characters together: a line may otherwise break between an
- * ideograph and a Latin letter, leaving "文" at the end of one line and
- * "A" at the start of the next.
- */
-internal const val MARK = "文⁠A"
+internal const val MARK = "cat"
 
-/** Fuki's tips, cycled one at a time on the home screen; the first explains hands-free mode. */
 internal val TIPS = listOf(
-    "Hands-free: scroll and I hide; stop and I translate. That's the whole trick.",
-    "Hold the $MARK bubble for the quick menu: translate now, peek at the original, and more.",
-    "Brave private tabs hide the page from me (they go black). Use a normal tab.",
-    "My lettering never blocks touches. Scroll right through it.",
-    "Lines pop in one by one, straight from the AI.",
-    "I remember names as you read, so characters stay who they are.",
-    "Starting another series? Hold $MARK → New series, and I'll forget the old names.",
-    "Pages go only to the AI you picked, nowhere else.",
-    "Loving a raw? Support the official release when it comes out.",
+    "When you stop scrolling, the next page translates automatically.",
+    "Hold the cat and choose Peek to see the original for four seconds.",
+    "Use a regular tab. Some private tabs block screen sharing.",
+    "Scroll right through the English text. It won’t block your touch.",
+    "Drag the cat to move it away from a speech bubble.",
+    "Starting a new series? Hold the cat and choose New series to reset names.",
+    "If the letters look small, adjust the text size in Tweaks.",
+    "Hold the cat to turn on Dark gaps for late-night reading.",
 )
 
-/**
- * The tips for [mode]. In tap-to-translate mode the hands-free tip would
- * contradict the caption right above it, so that mode opens with its own.
- */
 internal fun tipsFor(mode: CaptureMode): List<String> =
     if (mode == CaptureMode.AUTO) TIPS
-    else listOf("Tap mode: open a page, tap $MARK, and I letter it. Hands-free lives in Tweaks.") + TIPS.drop(1)
+    else listOf("Tap mode translates one page at a time. Tap the cat when you’re ready.") + TIPS.drop(1)
 
 /** The line Fuki letters to prove a key works: short, warm, and unmistakably Korean. */
 internal const val SAMPLE = "괜찮아. 내가 지켜줄게."

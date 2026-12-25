@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.0
+
+**A quieter home screen, a new floating cat and cleaner translations.**
+
+- Choose the page language and reading mode on the home screen. Tap **Translator** to see your AI model. The new **Tweaks** tabs jump straight to reading, scrolling, lettering, AI and advanced options.
+- Tap the floating cat to pause or resume. In tap mode, look for the lightning badge and tap to translate. Hold the cat to see the new menu, including **Peek 4s** to check the original.
+- The reader removes stray line-break escapes, keeps unused hyphens out of words and rejects unsupported dialogue and duplicate answers for one balloon. A unique source-text match can correct a misplaced translation without another AI request.
+- AI-only stays on by default. Local previews remain optional. Your selected model stays selected. If you notice misplaced lines on Flash-Lite, choose **Translator → Automatic** to have Flash read page images.
+
+**Updating an official installation from 0.9.2 or newer?** Open **MangaLens.apk** and choose **Update**. Leave the existing app installed to keep its settings and keys. Android 8 or later and arm64 are required.
+
 ## 2.1.0
 
 **Read the first translated balloons while Gemini is still working on the page.**

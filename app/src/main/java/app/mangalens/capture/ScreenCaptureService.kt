@@ -60,6 +60,7 @@ import app.mangalens.translate.GlossaryStore
 import app.mangalens.translate.LlmHttp
 import app.mangalens.translate.LocalPreviews
 import app.mangalens.translate.PendingRead
+import app.mangalens.translate.StoryContext
 import app.mangalens.translate.TranslationCache
 import app.mangalens.translate.TranslationService
 import app.mangalens.translate.WorkMemory
@@ -209,11 +210,18 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val running = MutableStateFlow(false)
 
         /**
-         * Whether translation is paused, for the home screen: it shows Fuki
-         * napping and offers "Wake up" instead of treating a paused session
+         * Whether translation is paused, for the home screen: it offers
+         * Resume instead of treating a paused session
          * as a running one.
          */
         val pausedState = MutableStateFlow(false)
+
+        /** A model or language change must not replay wording from the previous reader. */
+        internal fun readerChanged(before: AppSettings, after: AppSettings): Boolean =
+            before.provider != after.provider || before.customUrl != after.customUrl ||
+                before.model != after.model || before.effectiveModel() != after.effectiveModel() ||
+                before.sourceLang != after.sourceLang || before.aiReasoning != after.aiReasoning ||
+                before.aiVision != after.aiVision
 
         /** Changes to appearance or scrolling controls need no new AI request. */
         internal fun readChanged(before: AppSettings, after: AppSettings): Boolean =
@@ -361,7 +369,6 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     /** Dark gaps between panels; null until the projection starts. */
     private var shade: GapShadeController? = null
     private val ocr = OcrEngine()
-    private val cache = TranslationCache()
     // lazy: these need a Context, which a Service only has after construction
     private val glossary by lazy { GlossaryStore(this) }
     private val cast by lazy { CastBook(this) }
@@ -372,9 +379,17 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
      * makes one story consistent then contradicts the next.
      */
     private val works by lazy { WorkMemory(this, glossary, cast) }
-    private val translation by lazy { TranslationService(cache, glossary, cast) }
     private val previews = LocalPreviews()
-    private val pipeline by lazy { TranslatePipeline(ocr, translation, cache, glossary, cast, previews) }
+    @Volatile private var sessionReader = lazy { newReader() }
+    private val pipeline get() = sessionReader.value
+
+    // Dropping the whole reader also isolates late callbacks from a cancelled
+    // request. They may finish remembering a line, but only in the old cache.
+    private fun newReader(): TranslatePipeline {
+        val cache = TranslationCache()
+        val translation = TranslationService(cache, glossary, cast)
+        return TranslatePipeline(ocr, translation, cache, glossary, cast, previews)
+    }
 
     private val frameLock = Any()
     private var latestBitmap: Bitmap? = null
@@ -593,6 +608,8 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 // words the old key earned.
                 if (s.apiKey != settings.apiKey || s.provider != settings.provider) alerted = null
                 val changed = settingsLoaded && readChanged(settings, s)
+                val resetReader = changed && readerChanged(settings, s)
+                val modeChanged = settings.mode != s.mode
                 if (s.fastPreview && (!settings.fastPreview || settings.sourceLang != s.sourceLang)) {
                     scope.launch(Dispatchers.Default) { previews.warm(s.sourceLang) }
                 }
@@ -601,6 +618,10 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 if (changed) {
                     // A read and all its requests belong to one configuration.
                     takeDown()
+                    if (resetReader) {
+                        StoryContext.reset()
+                        sessionReader = lazy { newReader() }
+                    }
                     lastShown = emptyList()
                     shownOn = null
                     draws.clear()
@@ -611,6 +632,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 }
                 applyShadeSettings()
                 controller?.setManual(s.mode == CaptureMode.MANUAL)
+                if (modeChanged && running.value) updateNotification()
                 controller?.setScrollButtonShown(s.autoScrollButton)
                 autoScroller?.let { a ->
                     a.level = s.scrollLevel
@@ -739,8 +761,8 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         startTicker()
         scheduleScan()
         setPill(
-            if (settings.mode == CaptureMode.AUTO) "I'm on! Stop scrolling and I'll translate"
-            else "I'm on! Tap 文\u2060A to translate a page",
+            if (settings.mode == CaptureMode.AUTO) "Hands-free · Stop scrolling to translate"
+            else "Tap the cat to translate this page",
             2600,
         )
     }
@@ -1487,6 +1509,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     private fun startTranslate(auto: Boolean, settled: ScanSchedule.Sample? = null) {
         if (state == State.TRANSLATING || !settingsLoaded) return
         val settings = this.settings
+        val pipeline by sessionReader
         val quietMs = ScanSchedule.quietMs(auto, settings.stabilityMs)
         if (!auto) {
             scanJob?.cancel()
@@ -1737,7 +1760,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                                 suppressUntil = SystemClock.uptimeMillis() + 600
                                 show(shown, bmp, partial.containsFresh, partial.previews, partial.early)
                                 if (partial.note == "cleaning art…") {
-                                    setPill("✨ cleaning art…")
+                                    setPill("Cleaning artwork…")
                                     spoke = true
                                 }
                             }
@@ -1806,7 +1829,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
                 } else if (failure != null) {
                     setPill(failurePill(failure, partly = shown.isNotEmpty()), FAILURE_MS)
                 } else if (shown.isEmpty() && !auto) {
-                    setPill("no text on this page", 1800)
+                    setPill("No text detected", 1800)
                 } else if (spoke) {
                     setPill(null)
                 }
@@ -1944,9 +1967,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         lastShown = emptyList()
         shownOn = null
         works.startNewWork()
-        pipeline.forgetRecent()
+        sessionReader = lazy { newReader() }
         scheduleScan()
-        answer("new series · old names forgotten", 2000)
+        answer("New series · Names reset", 2000)
     }
 
     override fun onTogglePause() {
@@ -1959,9 +1982,9 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             takeDown()
             // A nap may end anywhere; whatever is restless then is learned again.
             onCaptureThread(captureHandler) { forgetRestless() }
-            answer("napping · tap 文\u2060A to wake me", 1600)
+            answer("Paused · Tap the cat to resume", 1600)
         } else {
-            answer("awake!", 1200)
+            answer("Translation resumed", 1200)
             scheduleScan()
         }
         pausedState.value = paused
@@ -1972,7 +1995,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     override fun onToggleMode() {
         val next = if (settings.mode == CaptureMode.AUTO) CaptureMode.MANUAL else CaptureMode.AUTO
         scope.launch { settingsRepo.setMode(next) }
-        answer(if (next == CaptureMode.AUTO) "hands-free · I translate when you stop" else "tap 文\u2060A to translate each page", 2200)
+        answer(if (next == CaptureMode.AUTO) "Hands-free · Stop scrolling to translate" else "Tap the cat to translate each page", 2200)
     }
 
     override fun onPeek() {
@@ -1998,7 +2021,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
     override fun onToggleDarkGaps() {
         val next = !settings.darkGaps
         scope.launch { settingsRepo.setDarkGaps(next) }
-        setPill(if (next) "🌙 dark gaps on" else "dark gaps off", 1800)
+        setPill(if (next) "Dark gaps on" else "Dark gaps off", 1800)
     }
 
     override fun isDarkGapsOn() = settings.darkGaps
@@ -2025,7 +2048,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         val scroller = autoScroller ?: return
         if (scroller.running) {
             scroller.stop(null)
-            answer("auto-scroll off", 1200)
+            answer("Auto-scroll off", 1200)
             return
         }
         if (!scroller.start()) {
@@ -2039,8 +2062,8 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
             return
         }
         answer(
-            if (scrollPage.translating()) "auto-scroll on · I stop at each page to translate it · tap 文\u2060A to nap and glide"
-            else "auto-scroll on · touch the screen to pause it",
+            if (scrollPage.translating()) "Auto-scroll pauses for translation"
+            else "Auto-scroll · Touch to pause",
             2600,
         )
     }
@@ -2052,7 +2075,7 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         scroller.level = next
         scroller.carryOn()
         scope.launch { settingsRepo.setScrollLevel(next) }
-        answer("speed $next", 900)
+        answer("Speed $next", 900)
     }
 
     // ---- notification ----
@@ -2071,8 +2094,13 @@ class ScreenCaptureService : Service(), OverlayController.Listener {
         )
         return NotificationCompat.Builder(this, MangaLensApp.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_bubble)
-            .setContentTitle("MangaLens is reading along")
-            .setContentText(if (paused) "Napping. Tap Resume to wake me" else "On. I translate the pages as you read")
+            .setColor(0xFF465ACC.toInt())
+            .setContentTitle(if (paused) "Translation paused" else "MangaLens is translating")
+            .setContentText(when {
+                paused -> "Tap Resume to keep reading."
+                settings.mode == CaptureMode.MANUAL -> "Tap the floating cat to translate a page."
+                else -> "Hands-free · Stop scrolling to translate."
+            })
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(0, if (paused) "Resume" else "Pause", serviceIntent(ACTION_TOGGLE_PAUSE, 2))
