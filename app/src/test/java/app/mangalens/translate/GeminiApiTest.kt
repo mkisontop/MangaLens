@@ -3,11 +3,13 @@ package app.mangalens.translate
 import app.mangalens.settings.AiReasoning
 import java.io.IOException
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -19,6 +21,8 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -184,6 +188,66 @@ class GeminiApiTest {
     }
 
     @Test
+    fun `a terminal event completes the read even if the connection stays open`() = runBlocking {
+        serve { ex ->
+            ex.startEvents()
+            ex.event(chunk(text("first"), finish = "FINISH_REASON_UNSPECIFIED"))
+            when {
+                ex.target.contains("done") -> ex.event("[DONE]")
+                ex.target.contains("cut") -> ex.event(chunk(text(" last"), finish = "MAX_TOKENS"))
+                else -> ex.event(chunk(text(" last"), finish = "STOP"))
+            }
+            ex.awaitHangUp()
+        }
+        for ((model, reason) in listOf("stop" to "STOP", "cut" to "MAX_TOKENS", "done" to "")) {
+            val deltas = mutableListOf<String>()
+            var finish: String? = null
+            val reply = withTimeout(3_000) {
+                GeminiApi.stream("K", model, body(), onFinish = { finish = it }) { deltas += it }
+            }
+            assertEquals(if (model == "done") listOf("first") else listOf("first", " last"), deltas)
+            assertEquals(deltas.joinToString(""), reply)
+            assertEquals(reason, finish)
+        }
+    }
+
+    @Test
+    fun `cancelling a losing request aborts a stalled HTTP error body`() = runBlocking {
+        val headers = CompletableDeferred<Unit>()
+        val hungUp = CompletableDeferred<Unit>()
+        serve { ex ->
+            ex.startEvents(400)
+            headers.complete(Unit)
+            ex.awaitHangUp()
+            hungUp.complete(Unit)
+        }
+        val request = async { GeminiApi.stream("K", "busy", body(), silenceMs = 5_000) }
+        withTimeout(3_000) {
+            headers.await()
+            delay(100) // Let OkHttp hand the response body to the reader.
+            request.cancelAndJoin()
+            hungUp.await()
+        }
+    }
+
+    @Test
+    fun `rate limits and overloads do not wait for a stalled error body`() = runBlocking {
+        serve { ex ->
+            ex.startEvents(if (ex.target.contains("busy")) 503 else 429)
+            ex.awaitHangUp()
+        }
+        for ((model, code) in listOf("busy" to 503, "quota" to 429)) {
+            try {
+                withTimeout(3_000) { GeminiApi.stream("K", model, body(), silenceMs = 10_000) }
+                fail("expected HTTP $code")
+            } catch (e: GeminiHttpException) {
+                assertEquals(code, e.code)
+                assertEquals(code == 429, e is GeminiRateLimited)
+            }
+        }
+    }
+
+    @Test
     fun `a refusal is found in a reply that is not text`() {
         assertEquals("PROHIBITED_CONTENT", GeminiApi.refusal(JSONObject("{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\"}}")))
         assertEquals("IMAGE_SAFETY", GeminiApi.refusal(JSONObject(chunk(text("I can't help with that."), finish = "IMAGE_SAFETY"))))
@@ -224,6 +288,32 @@ class GeminiApiTest {
     }
 
     // ---- over HTTP ----
+
+    @Test
+    fun `the duplicate reuses a separate pool and inherits the configured client`() {
+        val original = GeminiApi.client
+        val client = original.newBuilder().addInterceptor { it.proceed(it.request()) }.build()
+        try {
+            GeminiApi.client = client
+            val main = GeminiApi.clientFor(PageReader.SILENT_MS, independent = false)
+            val spare = GeminiApi.clientFor(PageReader.SILENT_MS, independent = true)
+            assertSame(client.connectionPool, main.connectionPool)
+            assertNotSame(main.connectionPool, spare.connectionPool)
+            assertSame(spare, GeminiApi.clientFor(PageReader.SILENT_MS, independent = true))
+            assertSame(client.dispatcher, spare.dispatcher)
+            assertSame(client.dns, spare.dns)
+            assertSame(client.sslSocketFactory, spare.sslSocketFactory)
+            assertEquals(client.interceptors, spare.interceptors)
+            assertEquals(PageReader.SILENT_MS.toInt(), spare.readTimeoutMillis)
+            val thorough = GeminiApi.clientFor(0, independent = true)
+            assertNotSame(client.connectionPool, thorough.connectionPool)
+            assertEquals(client.readTimeoutMillis, thorough.readTimeoutMillis)
+            GeminiApi.client = original
+            assertNotSame(thorough, GeminiApi.clientFor(0, independent = true))
+        } finally {
+            GeminiApi.client = original
+        }
+    }
 
     @Test
     fun `stream posts to the model's SSE endpoint with the key in a header only`() = runBlocking {

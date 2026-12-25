@@ -23,6 +23,30 @@ The current release is [**2.0.0**](https://github.com/mkisontop/MangaLens/releas
 [one-time update instructions](#one-time-update-from-091) instead of using
 the normal APK.
 
+## Faster reading in the development build
+
+**AI-only remains the default**, including after an upgrade. For a Korean
+chapter, select **Korean** so the phone can skip guessing the language.
+Keep **Reaction time** at 120 ms for the earliest automatic start. A new
+line still needs an answer from your provider.
+
+For rough English while you wait, enable **Tweaks → More options → Local
+previews**. Google Translate downloads a language pack on Wi-Fi (about
+30 MB per source language). With Auto, the download can start once OCR
+identifies the language. Until the pack is ready, the AI keeps working as
+usual. Once installed, the pack runs on the device.
+
+Only complete speech balloons with recognizable Korean, Japanese or
+Chinese text qualify. The status pill labels previews. Your provider's
+wording replaces them as it arrives. Previews never enter the translation
+cache, scroll memory or story context, and disappear when the pass ends,
+even if the provider fails.
+
+**Diagnostics** now reports **AI** for the first new provider text drawn
+and **preview** if a local preview reached the screen. **First** and
+**p95** still include previously translated lines. Use **AI** to check how
+long you actually waited for fresh text.
+
 ## What changed in 2.0
 
 The default **Reaction time** is now **120 ms**. MangaLens keeps your saved
@@ -175,9 +199,9 @@ signature.
 
 ## Translation
 
-MangaLens translates with AI, and only with AI: there is no free machine
-engine or offline engine, and no machine draft painted before the AI answers.
-Each line appears once, in the AI's words.
+The selected AI provider supplies every final translation. By default,
+each line appears in the AI's words. The development build also offers
+[optional local previews](#faster-reading-in-the-development-build).
 
 | Provider | Speed | Setup | Notes |
 |---|---|---|---|
@@ -227,7 +251,7 @@ Frame differ ──"screen went quiet" (120 ms by default)──┬──▶ Gem
                                               on empty ground beside it or on the sound itself
                                                           │
                                                           ▼
-                                  Overlay: each line fades in as it streams
+                                  Overlay draws each ready line at full opacity
 ```
 
 - **Reading starts in parallel.** By default Gemini can start reading after
@@ -238,10 +262,11 @@ Frame differ ──"screen went quiet" (120 ms by default)──┬──▶ Gem
   painted the moment the model has written it, dialogue first in reading
   order. On earlier hard test pages the first line took about 1.1–2.3 s
   after the request. Provider and connection times vary.
-  Two identical requests race (the second goes out once the first has
-  finished uploading, so it never slows it) and the slower is cancelled,
-  which cuts Google's occasional multi-second stalls; after a rate limit
-  only one request is sent.
+  The second request normally starts when the first upload finishes or
+  after one second, whichever comes first. It uses a separate connection
+  so a stalled connection cannot hold up both requests. The first usable
+  answer wins and the app cancels the other request. Data saver and recent
+  rate limits delay the second request.
 - **Faithful by instruction, checked by experts.** The prompt carries the
   rules a panel of reviewers (Japanese manga, Korean and Chinese, lettering)
   set after critiquing live output: every line translated in full, nothing
@@ -328,13 +353,10 @@ Key details:
   reading. OCR and balloon detection run side by side. A balloon with no
   recognized text gets a second look at an enlarged crop of the original
   full-resolution frame.
-- **Streamed AI rendering, no draft**: the AI reply is streamed and parsed
-  as it arrives, so each balloon is painted the moment the model finishes
-  writing it, in reading order — the page fills in balloon by balloon
-  instead of all at once when the last one closes. Nothing is painted first
-  and re-worded later: each line appears once, in the AI's words. While a
-  pass runs, the floating button's busy ring shows it; the status pill
-  speaks only for errors, a rejected key, your own taps and diagnostics.
+- **Streamed AI rendering.** The app draws each balloon as soon as its
+  translation and position are ready. If OCR confirms a line partway through
+  a pause in the stream, the line can appear during the pause. The floating
+  button's busy ring stays visible while the app works.
   Requests are laid out stable-first (system
   prompt, then glossary and cast, then the page), so providers that cache a
   request prefix reuse the series memory page after page; on the Anthropic
@@ -717,6 +739,30 @@ development build; official APKs can only be signed in CI. The separately
 named `MangaLens-legacy-update.apk` is a one-time Android 9+ migration artifact,
 not the normal download.
 
+### Timing fresh translations
+
+On a phone, enable **Diagnostics** and time a new page separately from
+scrolling back to one you have read. Keep the provider, model, language,
+network and reaction time the same across builds. Compare **AI** on new
+pages and **first** on return visits. A missing AI time means the app
+could not measure a new provider line on that pass.
+
+For an opt-in desktop test, set `GEMINI_API_KEY` in your environment and
+point `MANGALENS_PAGES` at a directory of JPG, PNG or WebP pages you are
+comfortable sending to Gemini. The test makes real requests and uses
+your quota. Set `MANGALENS_MODEL` to compare a specific model.
+
+```bash
+./gradlew :app:testDebugUnitTest --rerun --tests '*PageHarnessTest.translateRealPages' --info
+```
+
+Look for `[harness]` in the output and compare the rendered images in
+`app/build/harness/`. **Ready** measures the first available line.
+**First paint** includes layout and the first offscreen canvas draw with
+visible text. A value of `-1` means that event never happened. The timer
+starts with a decoded page and excludes screen capture, display scheduling
+and on-device ML Kit OCR.
+
 ## FAQ
 
 **Overlays don't appear?** Check "Display over other apps" is granted, and that
@@ -756,12 +802,10 @@ darken at all, check the page's gutters are pure white and not grey.
 keep the old shade up for about three frames. Scrolling readers (webtoons) are
 not affected.
 
-**Slow internet?** Lettering seen at an earlier stop repaints from memory at
-once, and new lines appear one by one as the AI writes them — there is no
-machine draft to fill in while you wait. Turn on **Data saver** in Tweaks →
-More options to shrink page uploads.
-With no connection at all nothing new is translated, and the status pill
-says the AI couldn't read the page, and why.
+**Slow internet?** Previously translated lines can reappear from memory.
+Turn on **Data saver** in Tweaks → More options to shrink page uploads.
+The development build's optional local previews can help while you wait.
+Final translations still require a working connection to your provider.
 
 **Which languages?** Korean, Japanese (incl. reasonable vertical text), Chinese
 (simplified & traditional) → English. Raws that were already translated once

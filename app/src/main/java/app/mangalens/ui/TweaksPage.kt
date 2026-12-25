@@ -697,7 +697,15 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
         startLabel = "Snappy",
         endLabel = "Patient",
     )
-    Helper("How long a page sits still before I read it.")
+    Helper("How long I wait after you stop scrolling. Your AI still needs time to answer.")
+    Spacer(Modifier.height(16.dp))
+    PopToggleRow(
+        "Local previews",
+        "Show rough English in speech bubbles while your AI reads. Wording may change. " +
+            "Google Translate downloads about 30 MB per language on Wi-Fi, then runs on your device.",
+        settings.fastPreview,
+        sink::setFastPreview,
+    )
     Spacer(Modifier.height(16.dp))
     PopSlider(
         "Skip the top of the screen",
@@ -783,7 +791,8 @@ private fun MoreOptionsBody(settings: AppSettings, sink: SettingsSink, drafts: A
     GroupTitle("Troubleshooting")
     PopToggleRow(
         "Diagnostics",
-        "See the first draw time and the outlines I found. After 20 automatic pages with text, p95 shows how fast 19 of the last 20 appeared.",
+        "See when new AI text and previews appear. First draw and p95 also count reused lines. " +
+            "After 20 automatic pages with text, p95 shows how fast 19 of the last 20 appeared.",
         settings.diagnostics,
         sink::setDiagnostics,
     )

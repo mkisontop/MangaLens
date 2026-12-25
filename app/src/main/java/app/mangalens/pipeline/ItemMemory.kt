@@ -68,7 +68,7 @@ internal class ItemMemory {
 
     /** The last frame's reduced greys, shared by recall and remember on the same frame. */
     private var grayOf: WeakReference<Bitmap>? = null
-    private var grayCache: Gray? = null
+    private var grayCache: Array<Gray>? = null
 
     /**
      * Remembers [found], as read off [bitmap], for later frames. The
@@ -79,7 +79,7 @@ internal class ItemMemory {
     @Synchronized
     fun remember(bitmap: Bitmap, found: List<PageItem>) {
         if (found.isEmpty()) return
-        val gray = grayFor(bitmap)
+        val gray = graysFor(bitmap, allPhases = false)[0]
         if (recalledOn?.get() === bitmap && recalledFrom.isNotEmpty()) {
             val seen = java.util.Collections.newSetFromMap(IdentityHashMap<Remembered, Boolean>())
             seen.addAll(recalledFrom)
@@ -104,35 +104,18 @@ internal class ItemMemory {
         recalledOn = null
         grayOf = null
         grayCache = null
-        phasesOf = null
-        phases = null
     }
-
-    private fun grayFor(bitmap: Bitmap): Gray {
-        grayCache?.takeIf { grayOf?.get() === bitmap }?.let { return it }
-        return Gray.of(bitmap).also {
-            grayCache = it
-            grayOf = WeakReference(bitmap)
-        }
-    }
-
-    private var phasesOf: WeakReference<Bitmap>? = null
-    private var phases: Array<Gray?>? = null
 
     /**
-     * [bitmap] reduced with its cells starting [phase] rows down. A page
-     * scrolls by any number of rows, and a fingerprint's cells line up with
-     * the frame's only at one of the [SCALE] phases: off by a row or two, a
-     * cell averages other strokes and the line matches nowhere.
+     * The first page only needs phase zero for remembering. Further pages
+     * can scroll any number of rows, so recall checks every alignment.
      */
-    private fun grayAt(bitmap: Bitmap, phase: Int): Gray {
-        if (phase == 0) return grayFor(bitmap)
-        val cache = phases?.takeIf { phasesOf?.get() === bitmap }
-            ?: arrayOfNulls<Gray>(SCALE).also {
-                phases = it
-                phasesOf = WeakReference(bitmap)
-            }
-        return cache[phase] ?: Gray.of(bitmap, phase).also { cache[phase] = it }
+    private fun graysFor(bitmap: Bitmap, allPhases: Boolean): Array<Gray> {
+        grayCache?.takeIf { grayOf?.get() === bitmap && (!allPhases || it.size == SCALE) }?.let { return it }
+        val levels = if (allPhases) Gray.phases(bitmap) else arrayOf(Gray.of(bitmap))
+        grayCache = levels
+        grayOf = WeakReference(bitmap)
+        return levels
     }
 
     /**
@@ -151,6 +134,7 @@ internal class ItemMemory {
         if (items.isEmpty()) return emptyList()
         val found = ArrayList<Pair<Int, PageItem>>()
         val from = ArrayList<Remembered>()
+        val grays by lazy(LazyThreadSafetyMode.NONE) { graysFor(bitmap, allPhases = true) }
         // Lines on one screen moved by one scroll share a phase: the one
         // that placed the last line is tried first.
         var phase = 0
@@ -160,7 +144,7 @@ internal class ItemMemory {
                 var at: Pair<Int, Int>? = null
                 for (k in 0 until SCALE) {
                     val ph = (phase + k) % SCALE
-                    val cy = find(grayAt(bitmap, ph), r) ?: continue
+                    val cy = find(grays[ph], r) ?: continue
                     at = verify(bitmap, r, (cy - r.cy) * SCALE + ph) ?: continue
                     phase = ph
                     break
@@ -557,8 +541,51 @@ internal class ItemMemory {
     }
 
     /** Quarter-scale grey image of a frame, its cells starting [phase] rows down. */
-    private class Gray(val w: Int, val h: Int, val px: IntArray) {
+    internal class Gray(val w: Int, val h: Int, val px: IntArray) {
         companion object {
+            /**
+             * Across four alignments nearly every pixel used to be read and
+             * converted to luma four times. Sum each strip of four pixels
+             * once and slide a four-row window over those sums. Keep the
+             * original rounding: per pixel first, then per complete cell.
+             */
+            fun phases(bitmap: Bitmap): Array<Gray> {
+                val width = bitmap.width
+                val height = bitmap.height
+                val w = width / SCALE
+                val frames = Array(SCALE) { phase ->
+                    val h = (height - phase) / SCALE
+                    Gray(w, h, IntArray(w * h))
+                }
+                val rows = IntArray(w * SCALE)
+                val sums = IntArray(w)
+                val band = minOf(height, 32)
+                val pixels = IntArray(width * band)
+                for (start in 0 until height step band) {
+                    val count = minOf(height - start, band)
+                    bitmap.getPixels(pixels, 0, width, 0, start, width, count)
+                    for (dy in 0 until count) {
+                        val y = start + dy
+                        val old = (y % SCALE) * w
+                        val top = y + 1 - SCALE
+                        val dst = if (top < 0) null else frames[top % SCALE].px
+                        val row = top / SCALE * w
+                        var i = dy * width
+                        for (x in 0 until w) {
+                            var sum = 0
+                            repeat(SCALE) {
+                                val p = pixels[i++]
+                                sum += ((p shr 16 and 0xFF) * 299 + (p shr 8 and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                            }
+                            sums[x] += sum - rows[old + x]
+                            rows[old + x] = sum
+                            if (dst != null) dst[row + x] = sums[x] / (SCALE * SCALE)
+                        }
+                    }
+                }
+                return frames
+            }
+
             fun of(bitmap: Bitmap, phase: Int = 0): Gray {
                 val w = bitmap.width / SCALE
                 val h = (bitmap.height - phase) / SCALE

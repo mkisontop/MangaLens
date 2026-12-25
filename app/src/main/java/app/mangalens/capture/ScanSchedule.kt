@@ -36,7 +36,8 @@ internal class ScanSchedule(
     }
 
     class Sample(val thumb: IntArray, val arrivedAt: Long, val motionAt: Long) {
-        fun settled(now: Long, stabilityMs: Int) = now >= motionAt + stabilityMs
+        fun settled(now: Long, stabilityMs: Int, movedUntil: Long = 0) =
+            now >= maxOf(motionAt, movedUntil) + stabilityMs
     }
 
     class Clear(val requestedAt: Long) {

@@ -54,6 +54,49 @@ class TranslationServiceTest {
     private val lines = listOf("괜찮아.", "내가 지켜줄게.")
 
     @Test
+    fun `a mixed page paints independent cache hits before sending the new lines`() = runBlocking {
+        val srv = serve { ex ->
+            val content = """{"bubbles":[{"id":0,"en":"I'll protect you."}]}"""
+            val answer = JSONObject().put("message", JSONObject().put("content", content))
+            ex.respond(200, JSONObject().put("choices", JSONArray().put(answer)).toString())
+        }
+        val settings = custom(srv)
+        val ns = LlmEngine(settings).cacheNamespace
+        val cache = TranslationCache()
+        cache.put(TranslationCache.key(ns, SourceLang.KO.name, lines.first()), "It's okay.")
+        val service = TranslationService(cache)
+        val replay = mutableListOf<Map<Int, String>>()
+        val result = service.translate(lines, SourceLang.KO, settings) { texts, fresh ->
+            if (!fresh) {
+                assertTrue(srv.exchanges.isEmpty())
+                replay.add(texts)
+            }
+        }
+        assertEquals(listOf(mapOf(0 to "It's okay.")), replay)
+        assertTrue(result.containsFresh)
+        assertEquals(listOf("It's okay.", "I'll protect you."), result.texts)
+        assertEquals(1, srv.exchanges.size)
+        assertTrue(!service.translate(lines, SourceLang.KO, settings).containsFresh)
+    }
+
+    @Test
+    fun `a cached clause being retranslated with its sentence does not flash on its own`() = runBlocking {
+        val srv = serve { ex -> ex.respond(500, "{}") }
+        val settings = custom(srv)
+        val cache = TranslationCache()
+        cache.put(TranslationCache.key(LlmEngine(settings).cacheNamespace, SourceLang.KO.name, lines.first()), "It's okay.")
+        try {
+            TranslationService(cache).translate(lines, SourceLang.KO, settings, runs = listOf(1, 1)) { _, _ ->
+                fail("A broken run was replayed")
+            }
+            fail("Expected the AI's failure")
+        } catch (e: RuntimeException) {
+            assertTrue(e.message.orEmpty().contains("HTTP 500"))
+        }
+        assertEquals(1, srv.exchanges.size)
+    }
+
+    @Test
     fun `an AI that fails is reported, not answered in other words`() = runBlocking {
         val srv = serve { ex -> ex.respond(500, "{\"error\":\"down\"}") }
         try {

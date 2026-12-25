@@ -34,10 +34,9 @@ import org.json.JSONObject
  * captions, text on the art, sound effects — and translates it, streaming
  * each piece back as it finishes.
  *
- * Everything here is shaped by the wait the reader feels. The model is
- * asked for as little output as a typeset page needs — box, kind, speaker,
- * source, English — because output tokens are most of the wait; colours
- * and orientation are measured from the pixels instead. The items stream
+ * Each item needs a box, source and English. Dialogue also names the
+ * speaker, and non-speech items specify their kind. Colours and
+ * orientation are measured from the pixels. The items stream
  * first and the series memory after them, so the first balloon is painted
  * while the model is still writing the rest. And because the time before
  * Gemini's first token varies from under two seconds to six, the same
@@ -66,13 +65,15 @@ class PageReader internal constructor(
 
     /**
      * One streamed request; the network, or a test's stand-in for it.
-     * [onSent] reports that the request has been uploaded, [onFinish] the
-     * model's reason for stopping once the reply has ended.
+     * [independent] gives the duplicate a different connection. [onSent]
+     * reports that the request has been uploaded, [onFinish] the model's
+     * reason for stopping once the reply has ended.
      */
     internal fun interface Transport {
         suspend fun stream(
             model: String,
-            body: JSONObject,
+            body: GeminiApi.Body,
+            independent: Boolean,
             onSent: () -> Unit,
             onFinish: (String) -> Unit,
             onDelta: suspend (String) -> Unit,
@@ -184,14 +185,15 @@ class PageReader internal constructor(
      */
     private suspend fun race(read: Read, page: PageRequest, model: String): Reply = coroutineScope {
         var current = GeminiApi.available(model)
-        val bodies = HashMap<String, JSONObject>()
+        val bodies = HashMap<String, GeminiApi.Body>()
         val asked = ArrayList<String>()
         val events = Channel<Event>(Channel.UNLIMITED)
         val contenders = ArrayList<Job>()
         fun launchContender() {
             val id = contenders.size
             val m = current
-            val body = bodies.getOrPut(m) { page.body(m) }
+            val body = bodies.getOrPut(m) { GeminiApi.Body(page.body(m)) }
+            val independent = id == 1 && m == asked.first()
             asked += m
             read.requests++
             contenders += launch {
@@ -199,7 +201,14 @@ class PageReader internal constructor(
                 var finish = ""
                 var streamed = false
                 try {
-                    val text = transport.stream(m, body, { read.sent(); events.trySend(Event.Sent(id)) }, { finish = it }) { delta ->
+                    val text = transport.stream(
+                        m, body, independent,
+                        onSent = {
+                            read.sent()
+                            events.trySend(Event.Sent(id))
+                        },
+                        onFinish = { finish = it },
+                    ) { delta ->
                         for (o in stream.feed(delta)) {
                             page.item(o)?.let {
                                 streamed = true
@@ -564,16 +573,15 @@ class PageReader internal constructor(
         /** Whether the configured provider reads pages AI-first. */
         fun supports(settings: AppSettings): Boolean = settings.provider == LlmProvider.GEMINI
 
-        private fun geminiTransport(settings: AppSettings) = Transport { model, body, onSent, onFinish, onDelta ->
+        private fun geminiTransport(settings: AppSettings) = Transport { model, body, independent, onSent, onFinish, onDelta ->
             LlmHttp.requireConfig(settings)
             // A page thought over lightly is never silent for long: a stream
             // quiet for [SILENT_MS] is a connection that died without saying
             // so (a mobile network's NAT forgot it, the phone changed
-            // networks), and both racers share it. Given up on, the race
-            // retries on a fresh one instead of waiting out the 90 s a
-            // thorough read needs.
+            // networks). If both connections stall, the race retries
+            // instead of waiting out the 90 s a thorough read needs.
             val silence = if (settings.aiReasoning == AiReasoning.THOROUGH) 0L else SILENT_MS
-            GeminiApi.stream(settings.apiKey, model, body, silence, onSent, onFinish, onDelta)
+            GeminiApi.stream(settings.apiKey, model, body, independent, silence, onSent, onFinish, onDelta)
         }
 
         private fun elapsedMs(since: Long): Long = (System.nanoTime() - since) / 1_000_000
@@ -751,8 +759,8 @@ class PageReader internal constructor(
             "lying wholly outside them."
 
         private val SYSTEM_PROMPT = """
-You are an elite manga/manhwa/manhua scanlation translator. You see one raw comic screenshot; your English is typeset straight over its lettering, so it must be right the first time.
-The request carries the series memory ("glossary", "characters"), then the page image, then "expected_source_language" and "story_so_far".
+Translate this raw manga/manhwa/manhua screenshot into scanlation-quality English for direct typesetting. Use the "glossary", "characters" and "story_so_far".
+Return compact single-line JSON, "items" first. Omit empty fields except {"items":[]} for a page without lettering.
 
 FIND THE LETTERING
 Find EVERY piece of non-English lettering yourself: balloons, captions, text on the art, signs, sound effects.
@@ -761,11 +769,11 @@ Find EVERY piece of non-English lettering yourself: balloons, captions, text on 
 - "src": the original lettering, one line per printed line or column.
 - Ignore phone and browser UI, watermarks, page numbers and credits. Omit lettering already in English.
 - ORDER: all speech, thought and narration first, in reading order, then all sfx and art_text; never interleave. Webtoon: top to bottom. Manga: tiers top to bottom, panels in a tier right to left, columns right to left.
-- "expected_source_language" is a guess: read whatever language the lettering really is.
-- "kind": thought only for cloud balloons or inner monologue (a spiky burst is a shout); narration only for caption boxes; other lettering on the art (side comments, signs, unboxed captions) is art_text.
+- Read the actual language even if "expected_source_language" differs.
+- Omit "kind" for speech including spiky shouts. Give thought only for cloud balloons or inner monologue, narration only for caption boxes, sfx for sound effects, art_text for other lettering on art (side comments, signs, unboxed captions).
 
 WHO IS SPEAKING — decide before translating
-"who": the speaker in at most two words — the English name from "characters"/"glossary", or a stable descriptor ("tall boy"); "" for narration and sound effects. Decide from balloon tails, who is drawn speaking, eye lines, and turn-taking continuing "story_so_far". Laughs and pants drawn around a character are theirs, not a "crowd", unless a crowd is drawn.
+Give "who" for dialogue and thoughts, at most two words. Use the established English name or a stable descriptor ("tall boy"). Decide from balloon tails, who is drawn speaking, eye lines and turn-taking continuing "story_so_far". A called name identifies the listener. Laughs and pants around a character are theirs unless a crowd is drawn.
 Supply omitted subjects from speaker, listener and story; if truly unresolvable, write an idiomatic subjectless line ("So annoying..."), never a broken fragment or an invented pronoun.
 Keep every pronoun already recorded in "characters"; never re-decide a character's gender.
 
@@ -786,7 +794,7 @@ TRANSLATE
 - A stammer repeats the first sound of the first English word ("Y-Your order..."); a drawn-out final vowel stretches the last word ("waaait"), never a tacked-on "aaah".
 
 AFTER THE ITEMS
-"new_terms": only names or recurring terms (techniques, realms, sects too) first established on this page and missing from the glossary. "characters": only characters on this page whose pronoun or register is not recorded yet. Keep both brief; leave them empty when nothing is new.
+"new_terms": only new names or recurring terms (techniques, realms, sects too) missing from the glossary. "characters": only characters on this page whose pronoun or register is not recorded yet. Omit both when nothing is new.
 """.trim()
 
         /**
@@ -800,7 +808,7 @@ AFTER THE ITEMS
 "box_2d":{"type":"ARRAY","items":{"type":"INTEGER"}},
 "kind":{"type":"STRING","enum":["speech","thought","narration","sfx","art_text"]},
 "who":{"type":"STRING"},"src":{"type":"STRING"},"en":{"type":"STRING"}},
-"required":["box_2d","kind","who","src","en"],"propertyOrdering":["box_2d","kind","who","src","en"]}},
+"required":["box_2d","src","en"],"propertyOrdering":["box_2d","kind","who","src","en"]}},
 "new_terms":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"src":{"type":"STRING"},"en":{"type":"STRING"}},
 "required":["src","en"],"propertyOrdering":["src","en"]}},
 "characters":{"type":"ARRAY","items":{"type":"OBJECT","properties":{

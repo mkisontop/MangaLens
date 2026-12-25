@@ -5,16 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Translation is the AI's alone, so nothing a reader sees may offer a
- * Google, offline or draft translation, or say a line is "upgrading". This
- * reads the UI's sources and checks their string literals only, so an
- * identifier such as a draft settings value does not trip it.
+ * The selected provider still supplies every final translation. Only
+ * the optional preview switch and the temporary status identify the
+ * on-device translator. Check literals so identifiers don't trip the test.
  */
 class UiCopyTest {
 
     private val literal = Regex("\"((?:[^\"\\\\]|\\\\.)*)\"")
 
-    private val banned = listOf("offline", "upgrading", "draft", "AI Pro", "Free · Google", "Google Translate")
+    private val banned = listOf("offline", "upgrading", "draft", "AI Pro", "Free · Google")
 
     private fun sources(): List<File> {
         val root = File("src/main/java/app/mangalens")
@@ -41,15 +40,22 @@ class UiCopyTest {
     }
 
     @Test
-    fun `no visible copy names Google`() {
-        // "Google" on screen reads as the machine translation coming back;
-        // the AI is called Gemini. Key-page URLs are lower case and pass.
+    fun `Google Translate is attributed only for optional previews`() {
+        val attributions = mutableListOf<String>()
         for (file in sources()) {
             for (m in literal.findAll(file.readText())) {
                 val text = m.groupValues[1]
-                assertTrue("${file.name}: \"$text\" names Google", !text.contains("Google"))
+                if (!text.contains("Google")) continue
+                val preview = when (file.name) {
+                    "TweaksPage.kt" -> text.startsWith("Google Translate downloads") && "Wi-Fi" in text
+                    "ScreenCaptureService.kt" -> text == "Preview · Google Translate"
+                    else -> false
+                }
+                assertTrue("${file.name}: \"$text\" names Google outside previews", preview)
+                attributions.add(file.name)
             }
         }
+        org.junit.Assert.assertEquals(listOf("ScreenCaptureService.kt", "TweaksPage.kt"), attributions.sorted())
     }
 
     @Test

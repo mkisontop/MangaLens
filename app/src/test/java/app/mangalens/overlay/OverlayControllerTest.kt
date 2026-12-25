@@ -220,6 +220,26 @@ class OverlayControllerTest {
     }
 
     @Test
+    fun `live lettering draws at full strength on the first frame and reports only visible cards`() {
+        val v = attach().bubbleView.apply {
+            layout(0, 0, 720, 1000)
+            clock = { 1000L }
+        }
+        val first = RenderBubble(Rect(110, 150, 610, 350), "Here!", "여기", Color.WHITE, Color.BLACK, false)
+        val second = first.shiftedBy(500)
+        var drawn = emptyList<RenderBubble>()
+        v.onNextBubbleDrawn = { drawn = it }
+        v.setBubbles(listOf(first, second))
+        v.keepClear = listOf(Rect(0, 0, 720, 500))
+        fun render() = Bitmap.createBitmap(720, 1000, Bitmap.Config.ARGB_8888).also { v.draw(Canvas(it)) }
+        val initial = render()
+        assertEquals(1, drawn.size)
+        assertTrue(second === drawn.single())
+        v.finishFades()
+        assertTrue("the first frame already contains the full lettering", initial.sameAs(render()))
+    }
+
+    @Test
     fun `nothing is drawn where the lettering keeps clear`() {
         val w = 720
         val h = 1000

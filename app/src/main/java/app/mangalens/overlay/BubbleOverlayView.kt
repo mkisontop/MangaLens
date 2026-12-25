@@ -479,8 +479,8 @@ class BubbleOverlayView(context: Context) : View(context) {
     /** Draws the cleanings alone, veiled or not: what erasure leaves of the page, for the page harness to measure. */
     internal var cleaningsOnly = false
 
-    /** Main thread. Fired once after the first nonzero-alpha text is drawn to the Canvas. */
-    internal var onNextBubbleDrawn: (() -> Unit)? = null
+    /** Main thread. The actual visible sources on the next frame with text. */
+    internal var onNextBubbleDrawn: ((List<RenderBubble>) -> Unit)? = null
 
     /** Grounds painted so far ([groundOf]), for tests to see what streaming costs. */
     internal var groundsPainted = 0
@@ -2237,7 +2237,7 @@ class BubbleOverlayView(context: Context) : View(context) {
         val now = if (list.any { it.since != 0L }) clock() else 0L
         var fading = false
         val clip = onNextBubbleDrawn?.let { RectF(canvas.clipBounds) }
-        var drewText = false
+        val drawn = if (clip == null) null else ArrayList<RenderBubble>()
         for (i in 0 until list.size) {
             val p = list[i]
             val l = p.lettering
@@ -2251,11 +2251,11 @@ class BubbleOverlayView(context: Context) : View(context) {
                 }
             }
             if (alpha > 0) {
-                if (clip != null && !drewText) {
+                if (clip != null) {
                     val ink = RectF(l.inkRect).apply { offset(0f, p.dy) }
-                    drewText = ink.intersect(clip) && keepClear.none {
+                    if (ink.intersect(clip) && keepClear.none {
                         it.left <= ink.left && it.top <= ink.top && it.right >= ink.right && it.bottom >= ink.bottom
-                    }
+                    }) drawn?.add(p.source)
                 }
                 if (veil > 0f) {
                     val under = p.source.bgColor
@@ -2266,9 +2266,9 @@ class BubbleOverlayView(context: Context) : View(context) {
             }
         }
         if (fading) postInvalidateOnAnimation()
-        if (drewText) onNextBubbleDrawn?.let { callback ->
+        if (!drawn.isNullOrEmpty()) onNextBubbleDrawn?.let { callback ->
             onNextBubbleDrawn = null
-            callback()
+            callback(drawn)
         }
     }
 

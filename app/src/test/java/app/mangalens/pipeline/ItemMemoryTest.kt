@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import app.mangalens.translate.ItemKind
 import app.mangalens.translate.PageItem
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -297,6 +298,49 @@ class ItemMemoryTest {
         balloon(nc, "ABCD", 360f, 400f, "")
         balloon(nc, "ABCD", 360f, 1000f, "")
         assertTrue(memory.recall(next).isEmpty())
+    }
+
+    @Test
+    fun allScrollAlignmentsMatchTheFourIndependentScans() {
+        val rng = Random(213)
+        // Exercise every remainder in each direction and the row-band boundary.
+        for (width in 35..38) for (height in 29..36) {
+            val bitmap = Bitmap.createBitmap(
+                IntArray(width * height) { rng.nextInt() or Color.BLACK }, width, height, Bitmap.Config.ARGB_8888,
+            )
+            val frames = ItemMemory.Gray.phases(bitmap)
+            for ((phase, actual) in frames.withIndex()) {
+                val expected = ItemMemory.Gray.of(bitmap, phase)
+                assertEquals(expected.w, actual.w)
+                assertEquals(expected.h, actual.h)
+                assertArrayEquals("$width x $height starting at $phase", expected.px, actual.px)
+            }
+        }
+    }
+
+    @Test
+    fun timeAllScrollAlignmentsOnAFreshPage() {
+        val rng = Random(929)
+        val page = Bitmap.createBitmap(
+            IntArray(1080 * 2400) { rng.nextInt() or Color.BLACK }, 1080, 2400, Bitmap.Config.ARGB_8888,
+        )
+        val separate = mutableListOf<Long>()
+        val together = mutableListOf<Long>()
+        repeat(7) { run ->
+            val start = System.nanoTime()
+            val original = Array(4) { ItemMemory.Gray.of(page, it) }
+            val middle = System.nanoTime()
+            val combined = ItemMemory.Gray.phases(page)
+            val end = System.nanoTime()
+            if (run >= 2) {
+                separate += middle - start
+                together += end - middle
+            }
+            for (p in original.indices) assertArrayEquals(original[p].px, combined[p].px)
+        }
+        // Host scheduling varies, so only equivalence is a test assertion.
+        fun medianUs(samples: List<Long>) = samples.sorted()[samples.size / 2] / 1_000
+        println("1080 × 2400 recall grids: four scans ${medianUs(separate)} μs, one pass ${medianUs(together)} μs")
     }
 
     @Test

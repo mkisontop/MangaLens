@@ -43,9 +43,8 @@ enum class AiVisionMode { AUTO, ALWAYS, OFF }
 enum class AiReasoning { FAST, BALANCED, THOROUGH }
 
 /**
- * Everything a pass needs to know. Translation is the AI's alone — there is
- * no machine or on-device engine to pick — so what matters is which
- * provider answers, with which key and model.
+ * Everything a pass needs to know. Only the configured provider supplies
+ * final translations. On-device previews are optional and transient.
  */
 data class AppSettings(
     /**
@@ -62,6 +61,8 @@ data class AppSettings(
     val aiVision: AiVisionMode = AiVisionMode.AUTO,
     val aiReasoning: AiReasoning = AiReasoning.BALANCED,
     val dataSaver: Boolean = false,
+    /** Show temporary, on-device English while waiting for the configured provider. */
+    val fastPreview: Boolean = false,
     /**
      * Lets an image model redraw the art under lettering that sits on the
      * art itself — the scanlation redrawer's job, where a local
@@ -139,6 +140,7 @@ private object Keys {
     val AI_VISION = stringPreferencesKey("ai_vision")
     val AI_REASONING = stringPreferencesKey("ai_reasoning")
     val DATA_SAVER = booleanPreferencesKey("data_saver")
+    val FAST_PREVIEW = booleanPreferencesKey("fast_preview")
     val AI_CLEANUP = booleanPreferencesKey("ai_cleanup")
     val DIAGNOSTICS = booleanPreferencesKey("diagnostics")
     val TEXT_SCALE = floatPreferencesKey("text_scale")
@@ -297,6 +299,7 @@ internal fun settingsFromPreferences(p: Preferences, credentials: Preferences = 
         aiVision = enumOr(p[Keys.AI_VISION], d.aiVision),
         aiReasoning = enumOr(p[Keys.AI_REASONING], d.aiReasoning),
         dataSaver = p[Keys.DATA_SAVER] ?: d.dataSaver,
+        fastPreview = p[Keys.FAST_PREVIEW] ?: d.fastPreview,
         aiCleanup = p[Keys.AI_CLEANUP] ?: d.aiCleanup,
         diagnostics = p[Keys.DIAGNOSTICS] ?: d.diagnostics,
         textScale = p[Keys.TEXT_SCALE] ?: d.textScale,
@@ -350,6 +353,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAiVision(v: AiVisionMode) = context.settingsStore.edit { it[Keys.AI_VISION] = v.name }
     suspend fun setAiReasoning(v: AiReasoning) = context.settingsStore.edit { it[Keys.AI_REASONING] = v.name }
     suspend fun setDataSaver(v: Boolean) = context.settingsStore.edit { it[Keys.DATA_SAVER] = v }
+    suspend fun setFastPreview(v: Boolean) = context.settingsStore.edit { it[Keys.FAST_PREVIEW] = v }
     suspend fun setAiCleanup(v: Boolean) = context.settingsStore.edit { it[Keys.AI_CLEANUP] = v }
     suspend fun setDiagnostics(v: Boolean) = context.settingsStore.edit { it[Keys.DIAGNOSTICS] = v }
     suspend fun setTextScale(v: Float) = context.settingsStore.edit { it[Keys.TEXT_SCALE] = v }

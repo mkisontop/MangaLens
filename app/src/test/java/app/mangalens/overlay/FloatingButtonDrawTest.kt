@@ -52,6 +52,15 @@ class FloatingButtonDrawTest {
     }
 
     @Test
+    fun `the capture check has a visible stationary ring`() {
+        val idle = render {}
+        val checking = render { setBusy(true, sweep = false) }
+        val later = render { setBusy(true, sweep = false) }
+        assertTrue("the busy arc is already visible", !checking.sameAs(idle))
+        assertTrue("waiting does not cause new animation frames", checking.sameAs(later))
+    }
+
+    @Test
     fun `busy draws its ring without trouble in either state`() {
         for (paused in listOf(false, true)) {
             val bmp = render {

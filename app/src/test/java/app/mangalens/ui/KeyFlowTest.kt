@@ -41,6 +41,7 @@ class KeyFlowTest {
         override fun setAiVision(v: AiVisionMode) = Unit
         override fun setAiReasoning(v: AiReasoning) = Unit
         override fun setDataSaver(v: Boolean) = Unit
+        override fun setFastPreview(v: Boolean) = Unit
         override fun setAiCleanup(v: Boolean) = Unit
         override fun setDiagnostics(v: Boolean) = Unit
         override fun setTextScale(v: Float) = Unit

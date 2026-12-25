@@ -8,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,6 +39,34 @@ class StreamCancellationTest {
             withTimeout(5_000) { assertEquals("first", request.await()) }
             assertEquals(listOf("first"), deltas)
         }
+    }
+
+    @Test
+    fun openAiFinishIncludesLastContentAndIgnoresNullReasons() = runBlocking {
+        val events = Buffer()
+        for ((content, reason) in listOf("first" to "null", " last" to "\"stop\"")) {
+            events.writeUtf8("""data: {"choices":[{"delta":{"content":"$content"},"finish_reason":$reason}]}""")
+                .writeUtf8("\n\n")
+        }
+        val tail = "data: [DONE]\n\n"
+        events.writeUtf8(tail)
+        val deltas = mutableListOf<String>()
+        assertEquals("first last", LlmHttp.readEvents(events, anthropic = false) { deltas += it })
+        assertEquals(listOf("first", " last"), deltas)
+        assertEquals(tail, events.readUtf8())
+    }
+
+    @Test
+    fun anthropicMessageStopFinishesTheReply() = runBlocking {
+        val tail = "data: {\"type\":\"ping\"}\n\n"
+        val events = Buffer()
+            .writeUtf8("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n")
+            .writeUtf8("data: {\"type\":\"message_stop\"}\n\n")
+            .writeUtf8(tail)
+        val deltas = mutableListOf<String>()
+        assertEquals("first", LlmHttp.readEvents(events, anthropic = true) { deltas += it })
+        assertEquals(listOf("first"), deltas)
+        assertEquals(tail, events.readUtf8())
     }
 
     @Test

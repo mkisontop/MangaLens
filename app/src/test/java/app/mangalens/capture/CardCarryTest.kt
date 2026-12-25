@@ -50,6 +50,17 @@ class CardCarryTest {
     )
 
     @Test
+    fun previewsFillOnlyOpenBalloonsAndNeverJoinTheCarriedList() {
+        val known = card(Rect(100, 430, 180, 475))
+        val carried = listOf(known)
+        val duplicate = card(Rect(70, 400, 355, 580)).copy(translated = "other wording")
+        val new = card(Rect(440, 410, 650, 540))
+        assertEquals(listOf(known, new), CardCarry.withPreviews(carried, listOf(duplicate, new)))
+        assertEquals(listOf(known), carried)
+        assertTrue(carried === CardCarry.withPreviews(carried, emptyList()))
+    }
+
+    @Test
     fun aCardMovesWithEverythingItPlaces() {
         val c = card(Rect(100, 500, 300, 560), balloon = Rect(80, 470, 320, 600))
         val m = c.shiftedBy(-200)

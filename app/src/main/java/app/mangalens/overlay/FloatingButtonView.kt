@@ -37,6 +37,7 @@ class FloatingButtonView(context: Context) : View(context) {
 
     private var paused = false
     private var busy = false
+    private var sweep = false
     private var manual = false
 
     /** 1 = live colors, 0 = paused; the one value every paint derives from. */
@@ -129,10 +130,11 @@ class FloatingButtonView(context: Context) : View(context) {
         updateDescription()
     }
 
-    /** Shows the sweeping arc while a translation pass is in flight. */
-    fun setBusy(busy: Boolean) {
-        if (this.busy == busy) return
+    /** Keep the arc still while capture is waiting for a checked frame. */
+    fun setBusy(busy: Boolean, sweep: Boolean = busy) {
+        if (this.busy == busy && this.sweep == sweep) return
         this.busy = busy
+        this.sweep = sweep
         invalidate()
     }
 
@@ -180,7 +182,7 @@ class FloatingButtonView(context: Context) : View(context) {
         // progress, and progress does not flinch when the button is pressed.
         // With animations off it holds still rather than spinning.
         if (busy) {
-            val animate = ValueAnimator.areAnimatorsEnabled()
+            val animate = sweep && ValueAnimator.areAnimatorsEnabled()
             val start = if (animate) (AnimationUtils.currentAnimationTimeMillis() % 1000L) * 0.36f else -90f
             canvas.drawArc(cx - ringR, cy - ringR, cx + ringR, cy + ringR, start, 270f, false, haloPaint)
             canvas.drawArc(cx - ringR, cy - ringR, cx + ringR, cy + ringR, start, 270f, false, ringPaint)

@@ -9,9 +9,12 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.Deflater
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -187,6 +190,18 @@ internal object GeminiApi {
     fun takesTemperature(model: String): Boolean = !GEMINI_LEVELS.containsMatchIn(model)
 
     /**
+     * Owned by one page and one model. Treat [json] as read-only once
+     * handed over. Racers can start on different threads, but serialize
+     * and gzip the large Base64 image just once. The bytes are immutable
+     * and each request wraps them with its own upload callback.
+     */
+    class Body(val json: JSONObject) {
+        val compressed: RequestBody by lazy {
+            gzip(json.toString().toByteArray(Charsets.UTF_8)).toRequestBody(JSON)
+        }
+    }
+
+    /**
      * One streamed `streamGenerateContent` call. Hands each piece of visible
      * (non-thought) text to [onDelta] as it arrives and returns the whole
      * text. Cancelling the caller aborts the request.
@@ -210,40 +225,68 @@ internal object GeminiApi {
         onSent: () -> Unit = {},
         onFinish: (String) -> Unit = {},
         onDelta: (suspend (String) -> Unit)? = null,
+    ): String = stream(apiKey, model, Body(body), false, silenceMs, onSent, onFinish, onDelta)
+
+    suspend fun stream(
+        apiKey: String,
+        model: String,
+        body: Body,
+        independent: Boolean,
+        silenceMs: Long,
+        onSent: () -> Unit,
+        onFinish: (String) -> Unit,
+        onDelta: (suspend (String) -> Unit)?,
     ): String = withContext(Dispatchers.IO) {
         val url = base + model + ":streamGenerateContent?alt=sse"
         withThinkingRetry(model, body) { b ->
-            val call = clientFor(silenceMs).newCall(post(url, apiKey, b, onSent))
+            val call = clientFor(silenceMs, independent).newCall(post(url, apiKey, b, onSent))
             LlmHttp.await(call).use { resp ->
-                if (!resp.isSuccessful) throw httpError(model, resp)
-                val source = resp.body?.source() ?: return@use ""
-                LlmHttp.abortOnCancel(call) { readEvents(source, onDelta, model, onFinish) }
+                // Include error bodies too. A losing request stuck reading
+                // an error would otherwise keep the winning page waiting.
+                LlmHttp.abortOnCancel(call) {
+                    if (!resp.isSuccessful) throw httpError(model, resp)
+                    val source = resp.body?.source() ?: return@abortOnCancel ""
+                    readEvents(source, onDelta, model, onFinish)
+                }
             }
         }
     }
 
-    @Volatile private var quiet: Triple<OkHttpClient, Long, OkHttpClient>? = null
+    private var quiet: Triple<OkHttpClient, Long, OkHttpClient>? = null
+    private var spare: Triple<OkHttpClient, Long, OkHttpClient>? = null
 
     /**
-     * [client], or one sharing its connections that gives up on a response
-     * silent for [silenceMs] (0: the client's own read timeout). An HTTP/2
-     * connection a read timed out on is pinged and dropped when it does not
-     * answer, so the retry goes out on a fresh one.
+     * By default OkHttp multiplexes both page requests over one HTTP/2
+     * socket. A stale connection then stalls both until the read timeout.
+     * Give the duplicate its own pool, keeping one idle connection between
+     * nearby pages and letting it go after a pause. Both clients inherit
+     * DNS, TLS, interceptors and request limits from the same client.
      */
-    private fun clientFor(silenceMs: Long): OkHttpClient {
-        if (silenceMs <= 0) return client
-        quiet?.takeIf { it.first === client && it.second == silenceMs }?.let { return it.third }
-        return client.newBuilder().readTimeout(silenceMs, TimeUnit.MILLISECONDS).build()
-            .also { quiet = Triple(client, silenceMs, it) }
+    @Synchronized
+    internal fun clientFor(silenceMs: Long, independent: Boolean): OkHttpClient {
+        val primary = client
+        if (!independent && silenceMs <= 0) return primary
+        val cached = if (independent) spare else quiet
+        if (cached != null && cached.first === primary && cached.second == silenceMs) return cached.third
+        val configured = primary.newBuilder().apply {
+            if (silenceMs > 0) readTimeout(silenceMs, TimeUnit.MILLISECONDS)
+            if (independent) connectionPool(ConnectionPool(1, 10, TimeUnit.SECONDS))
+        }.build()
+        val entry = Triple(primary, silenceMs, configured)
+        if (independent) spare = entry else quiet = entry
+        return configured
     }
 
     /** One plain `generateContent` call; returns the response document. */
     suspend fun generate(apiKey: String, model: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
         val url = base + model + ":generateContent"
-        withThinkingRetry(model, body) { b ->
-            LlmHttp.await(client.newCall(post(url, apiKey, b))).use { resp ->
-                if (!resp.isSuccessful) throw httpError(model, resp)
-                JSONObject(resp.body?.string() ?: "{}")
+        withThinkingRetry(model, Body(body)) { b ->
+            val call = client.newCall(post(url, apiKey, b))
+            LlmHttp.await(call).use { resp ->
+                LlmHttp.abortOnCancel(call) {
+                    if (!resp.isSuccessful) throw httpError(model, resp)
+                    JSONObject(resp.body?.string() ?: "{}")
+                }
             }
         }
     }
@@ -291,11 +334,11 @@ internal object GeminiApi {
         strained.clear()
     }
 
-    private fun post(url: String, apiKey: String, body: JSONObject, onSent: () -> Unit = {}): Request {
+    private fun post(url: String, apiKey: String, body: Body, onSent: () -> Unit = {}): Request {
         // A page's body is mostly Base64 JPEG, which gzip takes back most
         // of Base64's third from: a quarter less to push up a phone's slow
         // uplink, for ~10 ms of compressing. Google accepts it.
-        val payload = gzip(body.toString().toByteArray(Charsets.UTF_8)).toRequestBody(JSON)
+        val payload = body.compressed
         val signalling = object : RequestBody() {
             override fun contentType() = payload.contentType()
             override fun contentLength() = payload.contentLength()
@@ -327,12 +370,12 @@ internal object GeminiApi {
      * and remembers the refusal for the rest of the process, so only the
      * first page ever pays for the lesson.
      */
-    private suspend fun <T> withThinkingRetry(model: String, body: JSONObject, attempt: suspend (JSONObject) -> T): T {
+    private suspend fun <T> withThinkingRetry(model: String, body: Body, attempt: suspend (Body) -> T): T {
         try {
             return attempt(body)
         } catch (e: GeminiHttpException) {
             if (e.code != 400 || e.message?.contains("thinking", ignoreCase = true) != true) throw e
-            val config = body.optJSONObject("generationConfig")?.optJSONObject("thinkingConfig") ?: throw e
+            val config = body.json.optJSONObject("generationConfig")?.optJSONObject("thinkingConfig") ?: throw e
             val level = config.optString("thinkingLevel", "")
             val refusedKey = when {
                 level.isNotEmpty() && level != "low" -> level
@@ -340,14 +383,14 @@ internal object GeminiApi {
                 else -> throw e
             }
             rejected.getOrPut(model) { ConcurrentHashMap.newKeySet() }.add(refusedKey)
-            val retry = JSONObject(body.toString())
+            val retry = JSONObject(body.json.toString())
             val gen = retry.getJSONObject("generationConfig")
             if (refusedKey == "budget") {
                 gen.remove("thinkingConfig")
             } else {
                 gen.put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
             }
-            return attempt(retry)
+            return attempt(Body(retry))
         }
     }
 
@@ -357,7 +400,7 @@ internal object GeminiApi {
      * Reads a `streamGenerateContent?alt=sse` event stream to its end,
      * handing each visible text part to [onDelta] and returning the whole
      * text. Thought parts are dropped: they are the model's reasoning, not
-     * its answer. [onFinish] hears the last finish reason the stream gave,
+     * its answer. [onFinish] hears the finish reason the stream gave,
      * or an empty one when it gave none.
      */
     internal suspend fun readEvents(
@@ -370,27 +413,33 @@ internal object GeminiApi {
         val data = StringBuilder()
         var finish = ""
 
-        suspend fun dispatch() {
-            if (data.isEmpty()) return
+        // We request one candidate. A terminal event may carry the last
+        // text as well. Deliver it before stopping, without waiting for
+        // the HTTP body to close (which can take a full read timeout).
+        suspend fun dispatch(): Boolean {
+            if (data.isEmpty()) return false
             val payload = data.toString()
             data.setLength(0)
-            if (payload == "[DONE]") return
-            val o = runCatching { JSONObject(payload) }.getOrNull() ?: return
+            if (payload == "[DONE]") return true
+            val o = runCatching { JSONObject(payload) }.getOrNull() ?: return false
             o.optJSONObject("error")?.let { throw errorFor(model, it.optInt("code", 500), it.optString("message")) }
             blockReason(o)?.let { throw GeminiBlocked(it) }
-            val candidate = o.optJSONArray("candidates")?.optJSONObject(0) ?: return
-            candidate.optString("finishReason", "").let { if (it.isNotEmpty()) finish = it }
+            val candidate = o.optJSONArray("candidates")?.optJSONObject(0) ?: return false
             val text = visibleText(candidate)
             if (text.isNotEmpty()) {
                 full.append(text)
                 onDelta?.invoke(text)
             }
+            val reason = candidate.opt("finishReason") as? String ?: return false
+            if (reason.isEmpty() || reason == "FINISH_REASON_UNSPECIFIED") return false
+            finish = reason
+            return true
         }
 
         while (true) {
             val line = source.readUtf8Line() ?: break
             when {
-                line.isEmpty() -> dispatch()
+                line.isEmpty() -> if (dispatch()) break
                 line.startsWith("data:") -> {
                     if (data.isNotEmpty()) data.append('\n')
                     data.append(line.substring(5).removePrefix(" "))
@@ -453,8 +502,15 @@ internal object GeminiApi {
      * error envelope. [model] is recorded as missing when Google says it is
      * gone; "" records nothing.
      */
-    internal fun httpError(model: String, resp: Response): GeminiHttpException {
+    internal suspend fun httpError(model: String, resp: Response): GeminiHttpException {
+        // The headers are sufficient to back off or try the next model.
+        // An overloaded server may never send the promised error body.
+        when (resp.code) {
+            429 -> return GeminiRateLimited("Rate limit exceeded")
+            503 -> return GeminiHttpException(503, "Service unavailable")
+        }
         val raw = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+        currentCoroutineContext().ensureActive()
         // Errors come as {"error":{...}}, or wrapped in an array on the streaming endpoint.
         val error = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
             ?: runCatching { JSONArray(raw).optJSONObject(0)?.optJSONObject("error") }.getOrNull()

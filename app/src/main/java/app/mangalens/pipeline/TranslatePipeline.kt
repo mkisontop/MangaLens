@@ -26,31 +26,35 @@ import app.mangalens.translate.PageItem
 import app.mangalens.translate.PageKey
 import app.mangalens.translate.PageReader
 import app.mangalens.translate.PendingRead
+import app.mangalens.translate.PreviewTranslator
 import app.mangalens.translate.ReplayGeometry
 import app.mangalens.translate.TranslationCache
 import app.mangalens.translate.TranslationService
 import app.mangalens.translate.VisionLlmEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicReference
+import java.lang.ref.WeakReference
 
 /**
  * One pass over one stable frame.
  *
- * Every line on the page is the AI's. There is no machine draft painted
- * first and re-worded when the AI lands: each line appears once, in the
- * words it keeps, streamed onto the page via [onPartial] as the model
- * writes it. When the AI fails, the page says why ([PageResult.failure])
- * rather than showing some other translation in its place.
+ * The provider's lines stream onto the page via [translate] as the model
+ * writes them. Optional on-device previews are transient and delivered
+ * separately. Only the provider's words enter the final answer or scroll memory.
  *
  * With Gemini the page is read AI-first ([PageReader]): the screen goes to
  * the model the moment it is still, the model finds and translates every
@@ -66,6 +70,7 @@ class TranslatePipeline(
     private val cache: TranslationCache,
     private val glossary: GlossaryStore? = null,
     private val cast: CastBook? = null,
+    private val preview: PreviewTranslator? = null,
 ) {
 
     data class PageResult(
@@ -90,6 +95,10 @@ class TranslatePipeline(
          * so this is the only thing that tells the reader why it stays raw.
          */
         val failure: String? = null,
+        /** False for cached pages, pure recall and preview-only updates. */
+        val containsFresh: Boolean = true,
+        /** Temporary on-device lettering. Always empty in the final answer. */
+        val previews: List<RenderBubble> = emptyList(),
     )
 
     /**
@@ -173,14 +182,14 @@ class TranslatePipeline(
 
     /** The scroll signature measured when [startRead] last ran, and the frame it was measured on. */
     @Volatile
-    private var lastMatch: Pair<Bitmap, ScrollMatch>? = null
+    private var lastMatch: Pair<WeakReference<Bitmap>, ScrollMatch>? = null
 
     /**
      * [bitmap]'s scroll signature, when the read started for it measured
      * one (AI-first reads do, before they send); null otherwise. Never
      * measured here: this is for the main thread.
      */
-    internal fun signatureOf(bitmap: Bitmap): ScrollMatch? = lastMatch?.takeIf { it.first === bitmap }?.second
+    internal fun signatureOf(bitmap: Bitmap): ScrollMatch? = lastMatch?.takeIf { it.first.get() === bitmap }?.second
 
     /** Whether pages are read AI-first under [settings]. */
     fun readsAiFirst(settings: AppSettings): Boolean =
@@ -207,7 +216,7 @@ class TranslatePipeline(
      */
     private fun stripRead(reader: PageReader, bitmap: Bitmap, settings: AppSettings, scope: CoroutineScope): StripRead? {
         val match = ScrollMatch.of(bitmap)
-        lastMatch = bitmap to match
+        lastMatch = WeakReference(bitmap) to match
         val last = seen ?: return null
         val d = match.scrolledFrom(last.match) ?: return earlierPage(match)
         val h = bitmap.height
@@ -295,9 +304,9 @@ class TranslatePipeline(
      * both at once since neither needs the other, then a second enlarged
      * look at any balloon OCR read nothing in.
      *
-     * Read AI-first, the model reads the page itself and OCR only backs it
-     * up once the stream has ended: it is left out here, so nothing
-     * painted waits on it, and [withOcr] adds it when it is wanted.
+     * Read AI-first, the model reads the page itself. [withOcr] adds
+     * supporting lines alongside the stream, so the first balloon need
+     * never wait for recognition of the complete page.
      */
     suspend fun analyze(
         bitmap: Bitmap,
@@ -473,31 +482,54 @@ class TranslatePipeline(
         settings: AppSettings,
         onPartial: (suspend (PageResult) -> Unit)? = null,
         read: PendingRead? = null,
-    ): PageResult {
-        if (readsAiFirst(settings) && analysis.useVision) {
-            val wrapped = onPartial?.let { emit ->
-                val f: suspend (PageResult) -> Unit = { pr -> emit(pr.copy(bubbles = soleClaimants(pr.bubbles))) }
-                f
+    ): PageResult = coroutineScope {
+        val aiFirst = readsAiFirst(settings) && analysis.useVision
+        val previews = if (settings.fastPreview && preview != null && onPartial != null) {
+            PagePreviews(this, preview, onPartial)
+        } else null
+        // At most one card may wipe each detected balloon.
+        val wrapped: (suspend (PageResult) -> Unit)? = onPartial?.let { emit ->
+            { page ->
+                val claimed = page.copy(bubbles = soleClaimants(page.bubbles))
+                if (previews == null) emit(claimed) else previews.show(claimed)
             }
-            val raw = readPath(analysis, settings, wrapped, read)
-            val result = raw.copy(bubbles = soleClaimants(raw.bubbles))
-            val diag = analysis.diag
-            // The read's own timings are diagnostics too: with them off the
-            // status pill says what it always says.
-            return if (diag == null) result.copy(diag = null) else result.copy(
-                diag = "$diag · cards ${result.bubbles.size}" + (raw.diag?.let { " · $it" } ?: ""),
-                balloons = analysis.balloons,
-                panels = analysis.panels,
-            )
         }
-        read?.cancel()
+        val raw = try {
+            if (aiFirst) {
+                readPath(analysis, settings, wrapped, read, previews)
+            } else {
+                read?.cancel()
+                dispatch(analysis, settings, wrapped, previews)
+            }
+        } finally {
+            previews?.stop()
+        }
+        val result = raw.copy(bubbles = soleClaimants(raw.bubbles))
+        val diag = analysis.diag
+        if (diag == null) result.copy(diag = null) else result.copy(
+            diag = "$diag · cards ${result.bubbles.size}" + (raw.diag?.let { " · $it" } ?: ""),
+            balloons = analysis.balloons,
+            panels = analysis.panels,
+        )
+    }
+
+    /** Providers that use on-device regions, including text-only reads. */
+    private suspend fun dispatch(
+        analysis: Analysis,
+        settings: AppSettings,
+        onPartial: (suspend (PageResult) -> Unit)?,
+        previews: PagePreviews?,
+    ): PageResult {
         val bitmap = analysis.bitmap
         val ocrResult = analysis.ocr
         val detected = analysis.detected
         val balloons = analysis.balloons
         val bubbles = analysis.bubbles
-        val diag = analysis.diag
         val useVision = analysis.useVision
+        val anchorLines = analysis.anchorLines
+        val ignoreTop = analysis.ignoreTop
+        val ignoreBottom = analysis.ignoreBottom
+        val exclusions = analysis.exclusions
 
         if (bubbles.isEmpty()) {
             // Nothing was resolved into a region — but a page can plainly carry
@@ -510,49 +542,11 @@ class TranslatePipeline(
             val worthALook = useVision && (ocrResult.lines.isNotEmpty() || balloons.isNotEmpty())
             if (!worthALook) {
                 return PageResult(
-                    emptyList(), "", null, diag = diag?.plus(" · cards 0"),
-                    balloons = balloons, panels = analysis.panels,
+                    emptyList(), "", null, balloons = balloons, panels = analysis.panels, containsFresh = false,
                 )
             }
         }
 
-        // One balloon, one cleaning: two cards bound to the same detection
-        // would each stamp it opaque, and whichever draws later erases the
-        // other's text. The better-contained card keeps the balloon; the
-        // rest fall back to plain cards over their own boxes.
-        val wrapped = onPartial?.let { emit ->
-            val f: suspend (PageResult) -> Unit = { pr -> emit(pr.copy(bubbles = soleClaimants(pr.bubbles))) }
-            f
-        }
-        val raw = dispatch(
-            bitmap, settings, analysis.exclusions, wrapped,
-            ocrResult, bubbles, detected, analysis.anchorLines, analysis.ignoreTop, analysis.ignoreBottom, useVision,
-        )
-        val result = raw.copy(bubbles = soleClaimants(raw.bubbles))
-        return if (diag == null) result else result.copy(
-            diag = "$diag · cards ${result.bubbles.size}",
-            balloons = balloons,
-            panels = analysis.panels,
-        )
-    }
-
-    /**
-     * Translates one page of on-device regions: the providers that do not
-     * read pages AI-first, and pages read with the image turned off.
-     */
-    private suspend fun dispatch(
-        bitmap: Bitmap,
-        settings: AppSettings,
-        exclusions: List<Rect>,
-        onPartial: (suspend (PageResult) -> Unit)?,
-        ocrResult: OcrEngine.Result,
-        bubbles: List<Bubble>,
-        detected: List<Balloon>,
-        anchorLines: List<OcrLine>,
-        ignoreTop: Int,
-        ignoreBottom: Int,
-        useVision: Boolean,
-    ): PageResult {
         val vision = VisionLlmEngine(settings, glossary, cast)
         val artwork = PageArtwork(bitmap, detected)
 
@@ -566,16 +560,17 @@ class TranslatePipeline(
             visionCacheGet(pageKey, bubbles, bitmap.width, bitmap.height)?.let { cached ->
                 return PageResult(
                     toRender(artwork, cached, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions),
-                    vision.label, null,
+                    vision.label, null, containsFresh = false,
                 )
             }
         } else {
             val ns = vision.cacheNamespace.removePrefix("Vision:")
-            val dialogue = bubbles.filter { it.kind == BubbleKind.DIALOGUE }
-            if (dialogue.isNotEmpty() && translation.fullyCached(ns, ocrResult.lang, dialogue.map { it.text })) {
-                return aiTextTranslate(artwork, bubbles, ocrResult.lang, settings)
+            val texts = bubbles.map { it.text }.filter { it.isNotBlank() }
+            if (translation.fullyCached(ns, ocrResult.lang, texts)) {
+                return aiTextTranslate(artwork, bubbles, ocrResult.lang, settings).copy(containsFresh = false)
             }
         }
+        previews?.start(analysis, if (useVision) null else vision.cacheNamespace.removePrefix("Vision:"))
 
         // The answer streams, and every balloon it finishes is painted as it
         // lands, so the page fills in balloon by balloon in reading order
@@ -607,7 +602,17 @@ class TranslatePipeline(
                     // otherwise translated page. Anything it passed over
                     // that OCR *could* read is filled in from the text
                     // engine instead.
-                    val gap = gapFill(bubbles, pageBubbles, ocrResult.lang, settings)
+                    val gap = gapFill(
+                        bubbles, pageBubbles, ocrResult.lang, settings,
+                        onProgress = onPartial?.let { emit ->
+                            { filled, _ ->
+                                fromImage = toRender(
+                                    artwork, pageBubbles + filled, bubbles, anchorLines, ignoreTop, ignoreBottom, exclusions,
+                                )
+                                emit(PageResult(fromImage, vision.label, null))
+                            }
+                        },
+                    )
                     val complete = pageBubbles + gap.items
                     if (gap.failure == null) {
                         pageKey?.let { visionCachePut(it, bubbles, complete, bitmap.width, bitmap.height) }
@@ -631,14 +636,18 @@ class TranslatePipeline(
         // Lines the image read already put on the page stay unless the text
         // path answers the same balloon: a line losing to no line at all is
         // strictly a downgrade.
-        val onProgress: (suspend (List<RenderBubble>) -> Unit)? = onPartial?.let { emit ->
-            { rendered -> emit(PageResult(UpgradeMerge.merge(fromImage, rendered), vision.label, null)) }
+        val onProgress: (suspend (List<RenderBubble>, Boolean) -> Unit)? = onPartial?.let { emit ->
+            { rendered, fresh ->
+                emit(PageResult(UpgradeMerge.merge(fromImage, rendered), vision.label, null, containsFresh = fresh || fromImage.isNotEmpty()))
+            }
         }
         val text = aiTextTranslate(artwork, bubbles, ocrResult.lang, settings, onProgress)
-        val shown = UpgradeMerge.merge(fromImage, text.bubbles)
-        val failure = imageFailure ?: return text.copy(bubbles = shown)
-        return text.copy(
-            bubbles = shown,
+        val result = text.copy(
+            bubbles = UpgradeMerge.merge(fromImage, text.bubbles),
+            containsFresh = text.containsFresh || fromImage.isNotEmpty(),
+        )
+        val failure = imageFailure ?: return result
+        return result.copy(
             failure = AiFailure.cause(failure),
             alert = failure.takeIf(AiFailure::keyRejected)?.let { vision.label + " rejected the API key — check it in MangaLens" },
         )
@@ -661,6 +670,7 @@ class TranslatePipeline(
         settings: AppSettings,
         onPartial: (suspend (PageResult) -> Unit)?,
         pending: PendingRead?,
+        previews: PagePreviews?,
     ): PageResult = coroutineScope {
         val bitmap = analysis.bitmap
         val bubbles = analysis.bubbles
@@ -672,29 +682,6 @@ class TranslatePipeline(
             bitmap, analysis.detected, analysis.anchorLines,
             analysis.ignoreTop, analysis.ignoreBottom, analysis.exclusions, analysis.panels,
         )
-
-        // On-device OCR, when it was put off: read while the request is in
-        // flight, after lettering remembered from the last stop is back on
-        // screen, and never waited for until the stream has ended. A line
-        // the eraser found nothing under is backed by it as soon as it lands.
-        var ocrJob: Deferred<Analysis>? = null
-        val ocrRead = AtomicReference<Analysis?>()
-        var anchored = !analysis.ocrPending
-        fun ocrStart() {
-            if (ocrJob == null && analysis.ocrPending) {
-                ocrJob = async(Dispatchers.Default) { withOcr(analysis, settings).also(ocrRead::set) }
-            }
-        }
-        fun anchorIfRead() {
-            if (anchored) return
-            val lined = ocrRead.get() ?: return
-            resolver.anchor(lined.anchorLines)
-            anchored = true
-        }
-        suspend fun withLines(): Analysis = (ocrJob?.await() ?: withOcr(analysis, settings)).also {
-            if (!anchored) resolver.anchor(it.anchorLines)
-            anchored = true
-        }
 
         // Lettering remembered from earlier stops, found again on this frame.
         var recalled: List<PageItem>? = null
@@ -715,9 +702,12 @@ class TranslatePipeline(
                 memory.remember(bitmap, cached)
                 seen = Seen(matchOf(bitmap), cached)
             }
-            return@coroutineScope PageResult(resolver.resolve(cached), reader.label, null, diag = "cached")
+            return@coroutineScope PageResult(resolver.resolve(cached), reader.label, null, diag = "cached", containsFresh = false)
         }
         var read = pending ?: reader.start(this, bitmap, lang)
+        // Let OCR work alongside the pixel search through earlier pages.
+        // A verified cache hit above still needs no OCR at all.
+        val lines = async(Dispatchers.Default) { withOcr(analysis, settings) }
 
         val streamed = ArrayList<PageItem>()
         var firstAt = -1L
@@ -754,8 +744,9 @@ class TranslatePipeline(
 
         suspend fun paint() {
             val emit = onPartial ?: return
-            val shown = resolver.resolve(lettered(streamed))
-            if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null))
+            val added = fresh(streamed)
+            val shown = resolver.resolve(keep(added), added)
+            if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
         }
 
         // A strip read counts on memory for the rest of the screen; when
@@ -773,15 +764,33 @@ class TranslatePipeline(
             }
         }
         if (remembered.isNotEmpty()) paint()
-        ocrStart()
+
+        // An answer over lettering the eraser could not locate needs OCR
+        // to back its position. Revisit it as soon as OCR is ready, even
+        // when the next item and the end of the stream are seconds away.
+        // Resolution mutates per-frame caches. Serialize only painting,
+        // never the recognizer or the wait for another network item.
+        val painting = Mutex()
+        val anchored = async {
+            val lined = lines.await()
+            if (analysis.ocrPending && lined.anchorLines.isNotEmpty()) {
+                painting.withLock {
+                    resolver.anchor(lined.anchorLines)
+                    if (resolver.awaitingAnchor) paint()
+                }
+            }
+            previews?.start(lined)
+            lined
+        }
 
         var failure: Exception? = null
         val items: List<PageItem>? = try {
             read.collect { item ->
                 if (firstAt < 0) firstAt = elapsed()
-                streamed.add(item)
-                anchorIfRead()
-                paint()
+                painting.withLock {
+                    streamed.add(item)
+                    paint()
+                }
             }
         } catch (e: CancellationException) {
             // The reader moved on mid-read, usually having read what was
@@ -796,36 +805,59 @@ class TranslatePipeline(
             null
         }
 
+        val lined = anchored.await()
         if (items == null) {
             // Refused or failed. Whatever streamed stays, and whatever
             // on-device OCR read goes to the AI as text. Nothing else
             // translates the page: the failure is reported, so the reader
             // knows why lettering stays raw rather than seeing some other
             // translation in the AI's place.
-            val lined = withLines()
-            val partialShown = resolver.resolve(lettered(streamed))
+            val partialShown = resolver.resolve(lettered(streamed), fresh(streamed))
+            var streamedText: List<RenderBubble> = emptyList()
+            var freshText = false
+            val freshImage = resolver.containsFresh
             val text = try {
-                aiTextTranslate(PageArtwork(bitmap, lined.detected), lined.bubbles, lined.ocr.lang, settings)
+                aiTextTranslate(
+                    PageArtwork(bitmap, lined.detected), lined.bubbles, lined.ocr.lang, settings,
+                    onProgress = onPartial?.let { emit ->
+                        { cards, hasNew ->
+                            streamedText = cards
+                            freshText = hasNew
+                            val shown = UpgradeMerge.merge(cards, partialShown)
+                            if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = hasNew || freshImage))
+                        }
+                    },
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 null
             }
-            val shown = if (text == null) partialShown else UpgradeMerge.merge(text.bubbles, partialShown)
+            val fallback = text?.bubbles ?: streamedText
+            val shown = UpgradeMerge.merge(fallback, partialShown)
             val cause = failure?.let(AiFailure::cause) ?: "unexpected error"
             return@coroutineScope PageResult(
                 shown, reader.label, "AI read failed: $cause",
                 diag = "read failed: $cause at ${elapsed()} ms",
                 alert = failure?.takeIf(AiFailure::keyRejected)?.let { "Gemini rejected the API key — check it in MangaLens" },
                 failure = cause,
+                containsFresh = (text?.containsFresh ?: freshText) || freshImage,
             )
         }
 
         val answered = fresh(items)
         // What OCR read backs up the model from here: lines it left out,
         // and cards for lettering the eraser could not find under its box.
-        val lined = withLines()
-        val gap = gapItems(lined.bubbles, lined.detected, answered + remembered, lined.ocr.lang, settings)
+        val gap = gapItems(
+            lined.bubbles, lined.detected, answered + remembered, lined.ocr.lang, settings,
+            onProgress = onPartial?.let { emit ->
+                { filled, hasNew ->
+                    val itemsSoFar = answered + filled
+                    val shown = resolver.resolve(keep(itemsSoFar), if (hasNew) itemsSoFar else answered)
+                    if (shown.isNotEmpty()) emit(PageResult(shown, reader.label, null, containsFresh = resolver.containsFresh))
+                }
+            },
+        )
         val complete = answered + gap.items
         val finalItems = keep(complete)
         // What is stored is what the reader sees, so the next stop and a
@@ -848,7 +880,9 @@ class TranslatePipeline(
         }
         if (!nudge) memory.remember(bitmap, finalItems)
         lastItems = finalItems
-        var rendered = resolver.resolve(finalItems)
+        val providerItems = if (gap.containsFresh) complete else answered
+        var rendered = resolver.resolve(finalItems, providerItems)
+        val containsFresh = resolver.containsFresh
 
         // Lettering on detailed art has only been smoothed over locally.
         // Its ground is redrawn by the image model once the whole page is
@@ -865,7 +899,7 @@ class TranslatePipeline(
                 .take(AiCleaner.MAX_REGIONS)
         }
         if (targets.isNotEmpty()) {
-            onPartial?.invoke(PageResult(rendered, reader.label, "cleaning art…"))
+            onPartial?.invoke(PageResult(rendered, reader.label, "cleaning art…", containsFresh = containsFresh))
             val cleaned = withTimeoutOrNull(CLEANUP_TIMEOUT_MS) {
                 withContext(Dispatchers.IO) { AiCleaner(settings).cleanRegions(bitmap, targets.map { it.second.rect }) }
             }
@@ -886,7 +920,7 @@ class TranslatePipeline(
             }
         }
         PageResult(
-            rendered, reader.label, note,
+            rendered, reader.label, note, containsFresh = containsFresh,
             diag = "first ${if (firstAt >= 0) "$firstAt ms" else "—"} · done ${elapsed()} ms" +
                 read.summary.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
             failure = gap.failure?.let(AiFailure::cause),
@@ -913,8 +947,7 @@ class TranslatePipeline(
         }
 
     /** [bitmap]'s scroll signature: the one [startRead] measured when it was this frame's. */
-    private fun matchOf(bitmap: Bitmap): ScrollMatch =
-        lastMatch?.takeIf { it.first === bitmap }?.second ?: ScrollMatch.of(bitmap)
+    private fun matchOf(bitmap: Bitmap): ScrollMatch = signatureOf(bitmap) ?: ScrollMatch.of(bitmap)
 
     /**
      * Dialogue on-device analysis found in a detected balloon that the model
@@ -929,6 +962,7 @@ class TranslatePipeline(
         answered: List<PageItem>,
         lang: SourceLang,
         settings: AppSettings,
+        onProgress: (suspend (List<PageItem>, Boolean) -> Unit)?,
     ): Gap<PageItem> {
         val missing = bubbles.filter { b ->
             b.kind == BubbleKind.DIALOGUE && b.text.isNotBlank() &&
@@ -938,23 +972,46 @@ class TranslatePipeline(
                         (containedShare(a.box, b.box) > 0.3f || containedShare(b.box, a.box) > 0.3f)
                 }
         }
+        return translateMissing(missing, lang, settings, onProgress) { _, b, en ->
+            PageItem(Rect(b.box), ItemKind.SPEECH, b.text, en, vertical = b.vertical)
+        }
+    }
+
+    /** Stream each skipped balloon while the text model works on the rest. */
+    private suspend fun <T : Any> translateMissing(
+        missing: List<Bubble>,
+        lang: SourceLang,
+        settings: AppSettings,
+        onProgress: (suspend (List<T>, Boolean) -> Unit)?,
+        item: (Int, Bubble, String) -> T,
+    ): Gap<T> {
         if (missing.isEmpty()) return Gap(emptyList())
+        fun accepted(textAt: (Int) -> String?) = missing.mapIndexedNotNull { k, b ->
+            val en = JunkFilter.accept(b.text, textAt(k).orEmpty()) ?: return@mapIndexedNotNull null
+            item(k, b, en)
+        }
+        var streamed: List<T> = emptyList()
+        var containsFresh = false
         val outcome = try {
             translation.translate(
                 missing.map { it.text }, lang, settings,
                 kinds = missing.map { it.kind },
                 runs = missing.map { it.runId },
                 parts = missing.map { it.runPart },
+                onProgress = onProgress?.let { emit ->
+                    { texts, fresh ->
+                        streamed = accepted { texts[it] }
+                        containsFresh = fresh
+                        if (streamed.isNotEmpty()) emit(streamed, fresh)
+                    }
+                },
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return Gap(emptyList(), e)
+            return Gap(streamed, e, containsFresh)
         }
-        return Gap(missing.mapIndexedNotNull { k, b ->
-            val en = JunkFilter.accept(b.text, outcome.texts.getOrElse(k) { "" }) ?: return@mapIndexedNotNull null
-            PageItem(Rect(b.box), ItemKind.SPEECH, b.text, en, vertical = b.vertical)
-        })
+        return Gap(accepted { outcome.texts.getOrNull(it) }, containsFresh = outcome.containsFresh)
     }
 
     /**
@@ -962,7 +1019,7 @@ class TranslatePipeline(
      * failed when it did: those balloons stay in the original, and the
      * reader is told so rather than left to wonder.
      */
-    private class Gap<T>(val items: List<T>, val failure: Exception? = null)
+    private class Gap<T>(val items: List<T>, val failure: Exception? = null, val containsFresh: Boolean = false)
 
     /** The items the last completed pass resolved, for the page harness to record and replay. */
     @Volatile
@@ -1035,12 +1092,12 @@ class TranslatePipeline(
         bubbles: List<Bubble>,
         lang: SourceLang,
         settings: AppSettings,
-        onProgress: (suspend (List<RenderBubble>) -> Unit)? = null,
+        onProgress: (suspend (List<RenderBubble>, Boolean) -> Unit)? = null,
     ): PageResult {
         // Text-only requests can say nothing about a balloon OCR could not
         // read, so those regions are left out rather than sent as blanks.
         val idx = bubbles.indices.filter { bubbles[it].text.isNotBlank() }
-        if (idx.isEmpty()) return PageResult(emptyList(), "", null)
+        if (idx.isEmpty()) return PageResult(emptyList(), "", null, containsFresh = false)
 
         val outcome = translation.translate(
             idx.map { bubbles[it].text }, lang, settings,
@@ -1048,13 +1105,14 @@ class TranslatePipeline(
             runs = idx.map { bubbles[it].runId },
             parts = idx.map { bubbles[it].runPart },
             onProgress = onProgress?.let { emit ->
-                { texts ->
+                { texts, fresh ->
                     emit(
                         texts.entries.sortedBy { it.key }.mapNotNull { (k, en) ->
                             val b = bubbles[idx[k]]
                             val gated = JunkFilter.accept(b.text, en) ?: return@mapNotNull null
                             artwork.renderBubble(b.box, gated, b.text, b.vertical, b.kind)
-                        }
+                        },
+                        fresh,
                     )
                 }
             },
@@ -1065,7 +1123,7 @@ class TranslatePipeline(
                 ?: return@mapIndexedNotNull null
             artwork.renderBubble(b.box, gated, b.text, b.vertical, b.kind)
         }
-        return PageResult(rendered, outcome.engineLabel, null)
+        return PageResult(rendered, outcome.engineLabel, null, containsFresh = outcome.containsFresh)
     }
 
     /**
@@ -1082,31 +1140,15 @@ class TranslatePipeline(
         answered: List<VisionLlmEngine.VisionBubble>,
         lang: SourceLang,
         settings: AppSettings,
+        onProgress: (suspend (List<VisionLlmEngine.VisionBubble>, Boolean) -> Unit)?,
     ): Gap<VisionLlmEngine.VisionBubble> {
         val done = answered.filter { it.id >= 0 }.mapTo(HashSet()) { it.id }
         val missing = bubbles.indices.filter {
             it !in done && bubbles[it].kind == BubbleKind.DIALOGUE && bubbles[it].text.isNotBlank()
         }
-        if (missing.isEmpty()) return Gap(emptyList())
-
-        val outcome = try {
-            translation.translate(
-                missing.map { bubbles[it].text }, lang, settings,
-                kinds = missing.map { bubbles[it].kind },
-                runs = missing.map { bubbles[it].runId },
-                parts = missing.map { bubbles[it].runPart },
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return Gap(emptyList(), e)
+        return translateMissing(missing.map { bubbles[it] }, lang, settings, onProgress) { k, b, en ->
+            VisionLlmEngine.VisionBubble(missing[k], 0, 0, 0, 0, b.text, en, sfx = false)
         }
-
-        return Gap(missing.mapIndexedNotNull { k, i ->
-            val gated = JunkFilter.accept(bubbles[i].text, outcome.texts.getOrElse(k) { "" })
-                ?: return@mapIndexedNotNull null
-            VisionLlmEngine.VisionBubble(i, 0, 0, 0, 0, bubbles[i].text, gated, sfx = false)
-        })
     }
 
     // ---- vision result mapping ----
@@ -1307,11 +1349,78 @@ class TranslatePipeline(
         )
     }
 
+    /**
+     * Optional first look at dialogue while the provider is working.
+     * Keep a separate set of cards, never PageItems: previews cannot get
+     * into the AI's cache, scroll memory, gap detection or final answer.
+     * Only the small publication step shares a lock with the AI stream.
+     */
+    private inner class PagePreviews(
+        private val scope: CoroutineScope,
+        private val translator: PreviewTranslator,
+        private val emit: suspend (PageResult) -> Unit,
+    ) {
+        private val drawing = Mutex()
+        private val cards = ArrayList<RenderBubble>()
+        private var ai = PageResult(emptyList(), "", null, containsFresh = false)
+        private var job: Job? = null
+
+        private fun covered(box: Rect): Boolean = ai.bubbles.any {
+            overlapping(box, it.balloon?.box ?: it.box)
+        }
+
+        suspend fun show(page: PageResult) = drawing.withLock {
+            ai = page
+            cards.removeAll { covered(it.box) }
+            emit(page.copy(previews = cards.toList()))
+        }
+
+        fun start(lined: Analysis, textCache: String? = null) {
+            val lang = lined.ocr.lang
+            if (lang == SourceLang.AUTO) return
+            job = scope.launch(Dispatchers.Default) {
+                val candidates = lined.bubbles.filter { b ->
+                    b.kind == BubbleKind.DIALOGUE && Script.cjkCount(b.text) > 0 &&
+                        lined.detected.any { !it.partial && containedShare(b.box, it.box) > 0.8f } &&
+                        (textCache == null || !translation.fullyCached(textCache, lang, listOf(b.text)))
+                }
+                val waiting = drawing.withLock { candidates.filterNot { covered(it.box) } }
+                if (waiting.isEmpty()) return@launch
+                val artwork = PageArtwork(lined.bitmap, lined.detected)
+                try {
+                    translator.translate(waiting.map { it.text }, lang) { i, en ->
+                        currentCoroutineContext().ensureActive()
+                        val b = waiting.getOrNull(i) ?: return@translate
+                        val text = JunkFilter.accept(b.text, en) ?: return@translate
+                        val card = artwork.renderBubble(b.box, text, b.text, b.vertical, b.kind)
+                        val balloon = card.balloon ?: return@translate
+                        drawing.withLock {
+                            // A model reply can land during translation. It
+                            // always wins, even with a slightly different box.
+                            if (!covered(balloon.box) && cards.none { it.balloon === balloon }) {
+                                cards.add(card.copy(box = Rect(balloon.box)))
+                                emit(ai.copy(previews = cards.toList()))
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // A missing model or failed preview never fails a read.
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        }
+
+        fun stop() {
+            job?.cancel()
+        }
+    }
+
     // ---- shared rendering ----
 
-    // A streamed prefix and the final reply use the same frame. Keep
-    // prepared paper for this dispatch only, after the per-box trust check.
+    // Every new item renders the prefix again. The frame and detections
+    // stay fixed, so check the same box only once, including rejected ones.
     private class PageArtwork(val bitmap: Bitmap, val detected: List<Balloon>) {
+        val checked = HashMap<Rect, Balloon?>()
         val papers = java.util.IdentityHashMap<Balloon, BalloonFill.Paper>()
         val backgrounds = HashMap<Rect, Int>()
     }
@@ -1328,10 +1437,10 @@ class TranslatePipeline(
         // OCR often reads only part of a balloon, so a balloon whose ink is
         // one compact block of lettering around the part it did read is
         // lettering too; a face's ink is spread thin across it.
-        val balloon = balloonFor(box, detected)?.takeIf {
+        val balloon = if (checked.containsKey(box)) checked[box] else balloonFor(box, detected)?.takeIf {
             BalloonTrust.holdsOnly(bitmap, it, listOf(box)) ||
                 BalloonTrust.letteringBlock(bitmap, it)?.let { block -> Rect.intersects(block, box) } == true
-        }
+        }.also { checked[box] = it }
         val paper = balloon?.let { papers.getOrPut(it) { BalloonFill.prepare(bitmap, it) } }
         val bg = paper?.color ?: backgrounds.getOrPut(box) { PageColors.sampleBackground(bitmap, box) }
         val textColor = when {

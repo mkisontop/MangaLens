@@ -507,7 +507,7 @@ internal object LlmHttp {
      * thread between events; cancelling the coroutine cancels the call
      * ([abortOnCancel]), which fails the read and ends the stream.
      */
-    private suspend fun readEvents(
+    internal suspend fun readEvents(
         source: BufferedSource,
         anthropic: Boolean,
         onDelta: suspend (String) -> Unit,
@@ -520,12 +520,17 @@ internal object LlmHttp {
             data.setLength(0)
             if (payload == "[DONE]") return true
             val o = runCatching { JSONObject(payload) }.getOrNull() ?: return false
+            if (anthropic && o.optString("type") == "message_stop") return true
             val text = if (anthropic) anthropicDelta(o) else openAiDelta(o)
             if (text.isNotEmpty()) {
                 full.append(text)
                 onDelta(text)
             }
-            return false
+            // Some compatible servers never follow a final choice with
+            // [DONE]. Intermediate chunks carry an explicit JSON null.
+            if (anthropic) return false
+            val choice = o.optJSONArray("choices")?.optJSONObject(0)
+            return (choice?.opt("finish_reason") as? String)?.isNotBlank() == true
         }
         while (true) {
             val line = source.readUtf8Line() ?: break

@@ -17,14 +17,22 @@ import app.mangalens.translate.GeminiApi
 import app.mangalens.translate.GeminiHttpException
 import app.mangalens.translate.GeminiRateLimited
 import app.mangalens.translate.ItemKind
+import app.mangalens.translate.LlmEngine
 import app.mangalens.translate.PageItem
 import app.mangalens.translate.PageKey
 import app.mangalens.translate.PendingRead
+import app.mangalens.translate.PreviewTranslator
 import app.mangalens.translate.StoryContext
 import app.mangalens.translate.TranslationCache
 import app.mangalens.translate.TranslationService
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,14 +45,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * Every line on the page is the AI's, and each is lettered once. A page read
- * AI-first used to paint a machine draft first and re-word it when the AI
- * landed; now the only lines that reach the screen are the ones the model
- * wrote, and when it fails the page says why instead of showing some other
- * translation in its place.
+ * The default is AI only. Optional previews never become the page's
+ * answer, even when the provider fails, and cannot replace an AI line.
  *
  * The read is canned and on-device OCR is a stand-in, so nothing leaves the
  * machine: any other translation the pass asked for would reach the
@@ -68,11 +75,20 @@ class AiOnlyReadTest {
     }
 
     /** A page read that hands over [items] and ends — or then fails with [failure]. */
-    private class CannedRead(private val items: List<PageItem>, private val failure: Exception? = null) : PendingRead {
+    private class CannedRead(
+        private val items: List<PageItem>,
+        private val failure: Exception? = null,
+        private val before: suspend () -> Unit = {},
+        private val afterItem: suspend (PageItem) -> Unit = {},
+    ) : PendingRead {
         override val isActive: Boolean get() = false
 
         override suspend fun collect(onItem: (suspend (PageItem) -> Unit)?): List<PageItem> {
-            for (item in items) onItem?.invoke(item)
+            before()
+            for (item in items) {
+                onItem?.invoke(item)
+                afterItem(item)
+            }
             failure?.let { throw it }
             return items
         }
@@ -175,6 +191,31 @@ class AiOnlyReadTest {
     }
 
     @Test
+    fun `a streamed answer needing OCR becomes visible while the stream is still open`() = runBlocking {
+        failingAi()
+        val firstSent = CompletableDeferred<Unit>()
+        val painted = CompletableDeferred<Unit>()
+        val delayed = object : OcrEngine() {
+            override suspend fun recognize(bitmap: Bitmap, setting: SourceLang): Result {
+                firstSent.await()
+                return Result(listOf(line), SourceLang.KO)
+            }
+        }
+        val read = CannedRead(listOf(item), afterItem = {
+            firstSent.complete(Unit)
+            painted.await() // No second item or EOF can trigger this repaint.
+        })
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(delayed, TranslationService(cache), cache)
+        val result = withTimeout(5_000) {
+            pipeline.translate(pipeline.analyze(page, settings), settings, read = read, onPartial = { update ->
+                if (update.bubbles.singleOrNull()?.translated == item.en) painted.complete(Unit)
+            })
+        }
+        assertEquals(item.en, result.bubbles.single().translated)
+    }
+
+    @Test
     fun `a slow OCR never holds back the first line`() {
         // ML Kit takes from a fraction of a second to a few on a phone.
         // Read AI-first it only backs the model up, so the first line is
@@ -272,6 +313,236 @@ class AiOnlyReadTest {
             PageItem(box, ItemKind.SPEECH, text, "")
         }
         return bmp to items
+    }
+
+    @Test
+    fun `gap filling and text fallback both paint the first balloon before the second`() = runBlocking {
+        fun chunk(delta: String): String =
+            """{"candidates":[{"content":{"parts":[{"text":${JSONObject.quote(delta)}}]}}]}"""
+        server = FakeHttpServer { ex ->
+            ex.startEvents()
+            ex.event(chunk("""{"bubbles":[{"id":0,"en":"Wait!"}"""))
+            ex.event(chunk(""",{"id":1,"en":"Come back!"}]}"""))
+        }.also { GeminiApi.base = it.base }
+        val (frame, sources) = balloons(320f to "잠깐기다려요", 800f to "다시돌아와요")
+        for (error in listOf(null, GeminiRateLimited("quota exceeded"))) {
+            val cache = TranslationCache()
+            val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache)
+            val updates = ArrayList<List<String>>()
+            val result = pipeline.translate(
+                pipeline.analyze(frame, settings), settings, read = CannedRead(emptyList(), error),
+                onPartial = { update -> updates.add(update.bubbles.map { it.translated }) },
+            )
+            assertEquals(listOf("Wait!"), updates.first())
+            assertEquals(listOf("Wait!", "Come back!"), result.bubbles.map { it.translated })
+            assertEquals(if (error == null) null else "rate limited", result.failure)
+        }
+    }
+
+    private fun ocrFor(items: List<PageItem>) = object : OcrEngine() {
+        override suspend fun recognize(bitmap: Bitmap, setting: SourceLang) =
+            Result(items.map { OcrLine(it.src, it.box, false) }, SourceLang.KO)
+        override suspend fun recognizeRegion(bitmap: Bitmap, lang: SourceLang?) = emptyList<OcrLine>()
+    }
+
+    @Test
+    fun `a rejected image item and a cached gap cannot claim a new AI draw`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(640f to "잠깐기다려요")
+        val cache = TranslationCache()
+        cache.put(TranslationCache.key(LlmEngine(settings).cacheNamespace, SourceLang.KO.name, sources.single().src), "Wait!")
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache)
+        val ignored = item.copy(box = Rect(10, 0, 100, 2))
+        val result = pipeline.translate(
+            pipeline.analyze(frame, settings), settings, read = CannedRead(listOf(ignored)),
+            onPartial = { assertFalse(it.containsFresh) },
+        )
+        assertEquals("Wait!", result.bubbles.single().translated)
+        assertFalse(result.containsFresh)
+        assertTrue(ai.exchanges.isEmpty())
+    }
+
+    @Test
+    fun `mixed text pages only ask the preview model for uncached balloons`() = runBlocking {
+        val attempted = CountDownLatch(1)
+        val requested = CompletableDeferred<List<String>>()
+        val local = PreviewTranslator { lines, _, _ ->
+            requested.complete(lines)
+            attempted.countDown()
+        }
+        val ai = FakeHttpServer { ex ->
+            attempted.await(5, TimeUnit.SECONDS)
+            val reply = """{"bubbles":[{"id":0,"en":"Come back!"}]}"""
+            ex.respond(200, """{"choices":[{"message":{"content":${JSONObject.quote(reply)}}}]}""")
+        }.also { server = it }
+        val opts = settings.copy(
+            provider = LlmProvider.CUSTOM, model = "m", customUrl = ai.base + "chat",
+            aiVision = AiVisionMode.OFF, fastPreview = true,
+        )
+        val (frame, sources) = balloons(320f to "잠깐기다려요", 800f to "다시돌아와요")
+        val cache = TranslationCache()
+        cache.put(TranslationCache.key(LlmEngine(opts).cacheNamespace, SourceLang.KO.name, sources.first().src), "Wait!")
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = local)
+        val updates = ArrayList<TranslatePipeline.PageResult>()
+        val result = pipeline.translate(pipeline.analyze(frame, opts), opts, onPartial = { updates.add(it) })
+        assertEquals(listOf(sources.last().src), withTimeout(1_000) { requested.await() })
+        assertEquals("Wait!", updates.first().bubbles.single().translated)
+        assertFalse(updates.first().containsFresh)
+        assertEquals(listOf("Wait!", "Come back!"), result.bubbles.map { it.translated })
+    }
+
+    @Test
+    fun `preview paints while the provider waits but cannot win over an answer or enter memory`() = runBlocking {
+        val ai = failingAi()
+        val enabled = settings.copy(fastPreview = true)
+        val (frame, sources) = balloons(320f to "잠깐기다려요", 800f to "다시돌아와요")
+        val answers = listOf(sources[0].copy(en = "Wait!"), sources[1].copy(en = "Come back!"))
+        val ready = CompletableDeferred<Unit>()
+        val firstAnswer = CompletableDeferred<Unit>()
+        val late = CompletableDeferred<Unit>()
+        var calls = 0
+        val local = PreviewTranslator { lines, lang, send ->
+            calls++
+            assertEquals(SourceLang.KO, lang)
+            assertEquals(sources.map { it.src }, lines)
+            send(0, "One moment.")
+            send(1, "Return.")
+            ready.complete(Unit)
+            firstAnswer.await()
+            send(0, "Too late.")
+            late.complete(Unit)
+        }
+        val read = CannedRead(answers, before = { ready.await() }, afterItem = {
+            if (it == answers.first()) {
+                firstAnswer.complete(Unit)
+                late.await()
+            }
+        })
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = local)
+        val updates = ArrayList<TranslatePipeline.PageResult>()
+        val result = withTimeout(5_000) {
+            pipeline.translate(pipeline.analyze(frame, enabled), enabled, read = read, onPartial = { updates += it })
+        }
+        assertTrue(updates.first().bubbles.isEmpty())
+        assertFalse(updates.first().containsFresh)
+        assertEquals(listOf("One moment."), updates.first().previews.map { it.translated })
+        val mixed = updates.first { it.containsFresh }
+        assertEquals(listOf("Wait!"), mixed.bubbles.map { it.translated })
+        assertEquals(listOf("Return."), mixed.previews.map { it.translated })
+        assertFalse(updates.any { p -> p.previews.any { it.translated == "Too late." } })
+        assertTrue(updates.last().previews.isEmpty())
+        assertTrue(result.previews.isEmpty())
+        assertEquals(answers.map { it.en }, result.bubbles.map { it.translated })
+        assertEquals(answers, pipeline.lastItems)
+        val again = pipeline.translate(
+            pipeline.analyze(frame, enabled), enabled, read = CannedRead(emptyList()), onPartial = { updates += it },
+        )
+        assertFalse(again.containsFresh)
+        assertEquals(answers.map { it.en }, again.bubbles.map { it.translated })
+        assertEquals(1, calls)
+        assertTrue(ai.exchanges.isEmpty())
+    }
+
+    @Test
+    fun `previews require opt-in and a slow local model never delays a completed page`() = runBlocking {
+        val ai = failingAi()
+        val (frame, sources) = balloons(640f to "잠깐기다려요")
+        val answer = sources.single().copy(en = "Wait!")
+        val started = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val local = PreviewTranslator { _, _, _ ->
+            try {
+                started.complete(Unit)
+                awaitCancellation()
+            } finally {
+                stopped.complete(Unit)
+            }
+        }
+        for (enabled in listOf(false, true)) {
+            val opts = settings.copy(fastPreview = enabled)
+            val cache = TranslationCache()
+            val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = local)
+            val read = CannedRead(listOf(answer), before = { if (enabled) started.await() })
+            val result = withTimeout(5_000) {
+                pipeline.translate(
+                    pipeline.analyze(frame, opts), opts, read = read, onPartial = { assertTrue(it.previews.isEmpty()) },
+                )
+            }
+            assertEquals(enabled, started.isCompleted)
+            assertEquals(enabled, stopped.isCompleted)
+            assertEquals(answer.en, result.bubbles.single().translated)
+        }
+        assertTrue(ai.exchanges.isEmpty())
+    }
+
+    @Test
+    fun `on text-only reads a failed local model cannot change or delay the provider's answer`() = runBlocking {
+        val attempted = CountDownLatch(1)
+        val local = PreviewTranslator { _, _, send ->
+            send(0, "One moment.")
+            attempted.countDown()
+            error("model unavailable")
+        }
+        val ai = FakeHttpServer { ex ->
+            attempted.await(5, TimeUnit.SECONDS)
+            val reply = """{"bubbles":[{"id":0,"en":"Wait!"}]}"""
+            ex.respond(200, """{"choices":[{"message":{"content":${JSONObject.quote(reply)}}}]}""")
+        }.also { server = it }
+        val opts = settings.copy(
+            provider = LlmProvider.CUSTOM, model = "m", customUrl = ai.base + "chat",
+            aiVision = AiVisionMode.OFF, fastPreview = true,
+        )
+        val (frame, sources) = balloons(640f to "잠깐기다려요")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = local)
+        val partials = ArrayList<TranslatePipeline.PageResult>()
+        val result = pipeline.translate(pipeline.analyze(frame, opts), opts, onPartial = { partials += it })
+        assertEquals("One moment.", partials.first().previews.single().translated)
+        assertEquals("Wait!", result.bubbles.single().translated)
+        assertTrue(result.previews.isEmpty())
+        assertNull(result.failure)
+        assertEquals(1, ai.exchanges.size)
+        assertFalse(ai.exchanges.single().body.contains("One moment."))
+        assertFalse(ai.exchanges.single().body.contains("image_url"))
+    }
+
+    @Test
+    fun `scrolling away cancels the preview with the read and leaves no word behind`() = runBlocking {
+        val ai = failingAi()
+        val ready = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val local = PreviewTranslator { _, _, send ->
+            try {
+                send(0, "One moment.")
+                awaitCancellation()
+            } finally {
+                stopped.complete(Unit)
+            }
+        }
+        val opts = settings.copy(fastPreview = true)
+        val (frame, sources) = balloons(640f to "잠깐기다려요")
+        val cache = TranslationCache()
+        val pipeline = TranslatePipeline(ocrFor(sources), TranslationService(cache), cache, preview = local)
+        val pass = launch {
+            val read = CannedRead(emptyList(), before = { awaitCancellation() })
+            pipeline.translate(pipeline.analyze(frame, opts), opts, read = read, onPartial = {
+                if (it.previews.isNotEmpty()) ready.complete(Unit)
+            })
+        }
+        withTimeout(5_000) {
+            ready.await()
+            pass.cancelAndJoin()
+        }
+        assertTrue(stopped.isCompleted)
+        assertTrue(pipeline.lastItems.isEmpty())
+        val answer = sources.single().copy(en = "Wait!")
+        val next = pipeline.translate(
+            pipeline.analyze(frame, settings), settings, read = CannedRead(listOf(answer)),
+            onPartial = { assertTrue(it.previews.isEmpty()) },
+        )
+        assertEquals("Wait!", next.bubbles.single().translated)
+        assertTrue(ai.exchanges.isEmpty())
     }
 
     @Test

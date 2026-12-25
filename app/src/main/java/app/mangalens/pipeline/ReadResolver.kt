@@ -96,7 +96,22 @@ internal class ReadResolver(
     var freeItems: List<PageItem> = emptyList()
         private set
 
-    fun resolve(items: List<PageItem>): List<RenderBubble> {
+    /** A line from the last pass could still be placed if OCR vouches for it. */
+    var awaitingAnchor: Boolean = false
+        private set
+
+    /** True only when a new provider item actually contributed visible text. */
+    var containsFresh = false
+        private set
+
+    fun resolve(items: List<PageItem>, fresh: List<PageItem> = emptyList()): List<RenderBubble> {
+        // Wording.keep copies items whose English came from memory. Identity
+        // distinguishes those copies from a genuinely new line in this pass.
+        containsFresh = false
+        fun placedItem(item: PageItem) {
+            if (!containsFresh && fresh.any { it === item }) containsFresh = true
+        }
+        awaitingAnchor = false
         // Only this pass's drifted lines vouch for a balloon: one a line
         // drifted into on an earlier pass, and has since left for another
         // line to claim, would otherwise be trusted for that line too.
@@ -169,6 +184,7 @@ internal class ReadResolver(
                 free(usable[i])?.let {
                     out.add(it)
                     free.add(usable[i])
+                    placedItem(usable[i])
                 }
                 continue
             }
@@ -183,6 +199,7 @@ internal class ReadResolver(
                     free(usable[k])?.let {
                         out.add(it)
                         free.add(usable[k])
+                        placedItem(usable[k])
                     }
                 }
                 continue
@@ -197,17 +214,20 @@ internal class ReadResolver(
             val clusters = clusters(group.map { usable[it] }, balloon)
             if (clusters.size == 1) {
                 out.add(inBalloon(clusters[0][0], balloon, clusters[0]))
+                clusters[0].forEach(::placedItem)
             } else {
                 val lobes = lobes(balloon, clusters)
                 for ((k, members) in clusters.withIndex()) {
                     val lobe = lobes[k]
                     if (lobe != null) {
                         out.add(inBalloon(members[0], lobe, members))
+                        members.forEach(::placedItem)
                     } else {
                         for (m in members) {
                             free(m)?.let {
                                 out.add(it)
                                 free.add(m)
+                                placedItem(m)
                             }
                         }
                     }
@@ -771,7 +791,10 @@ internal class ReadResolver(
         val supported = anchorLines.any { l ->
             Rect.intersects(l.box, item.box) && containedShare(l.box, item.box) > 0.4f
         }
-        if (!supported) return null
+        if (!supported) {
+            awaitingAnchor = true
+            return null
+        }
         val bg = PageColors.sampleBackground(bitmap, item.box)
         return RenderBubble(
             box = Rect(item.box),

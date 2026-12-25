@@ -1,13 +1,24 @@
 package app.mangalens.settings
 
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsTest {
+
+    @Test
+    fun `only an explicit preview preference enables local drafts on a new install or upgrade`() {
+        assertFalse(AppSettings().fastPreview)
+        assertFalse(settingsFromPreferences(preferencesOf(stringPreferencesKey("engine") to "MLKIT")).fastPreview)
+        val enabled = preferencesOf(booleanPreferencesKey("fast_preview") to true)
+        assertTrue(settingsFromPreferences(enabled).fastPreview)
+        assertEquals(AppSettings().copy(fastPreview = true), settingsFromPreferences(enabled))
+    }
 
     private val providerKey = stringPreferencesKey("provider")
     private val legacyApiKey = stringPreferencesKey("api_key")

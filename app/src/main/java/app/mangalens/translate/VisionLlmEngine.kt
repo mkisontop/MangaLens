@@ -230,8 +230,7 @@ class VisionLlmEngine(
         }
 
         private val SYSTEM_PROMPT = """
-You are an elite manga/manhwa/manhua localization translator looking at one raw comic page screenshot. Your output is typeset straight onto the page, so it must be correct the first time.
-The request carries the series memory first ("glossary", "characters"), then the page image, then the page itself ("expected_source_language", "story_so_far", "detected_regions").
+Translate this raw manga/manhwa/manhua screenshot into scanlation-quality English for direct typesetting. Use the "glossary", "characters", "story_so_far" and "detected_regions".
 
 READING THE IMAGE
 Every region is outlined in magenta and labelled with its region id on a magenta badge at the region's top-left corner. For each region, read the original lettering under that outline directly from the art. "ocr_text_maybe_garbled" is a hint only — it is frequently wrong on vertical, stylized, handwritten and overlapping text, and the image always wins. Answer each region by its badge number. Never restate or adjust the given boxes.
@@ -266,9 +265,9 @@ MISSED TEXT
 If real comic text is visible with NO magenta outline, add an entry WITHOUT an id and WITH "box":[x,y,width,height], each value 0-1000 normalized to the FULL image (x and width against image width, y and height against image height). Never add boxes for app or browser UI.
 This is ONLY for text that has no outline of its own. Never add a no-id entry for text inside an outlined region — answer that region by its id, once. In particular, put a long line entirely in its region's own "en"; never continue it into a second entry, and never repeat a line you already gave by id. A duplicate entry is painted as a second card next to the balloon it belongs to.
 
-Respond with ONLY this JSON object, no markdown fences:
-{"bubbles":[{"id":<region id>,"who":"<speaker>","src":"<original>","en":"<English>","kind":"dialogue|sfx|skip"}, ...,{"box":[x,y,w,h],"who":"...","src":"...","en":"...","kind":"dialogue"}],"new_terms":{"<source name/term>":"<English>"},"characters":{"<English name>":{"pronoun":"he|she|they","register":"<how they speak>","note":"<role or relationship>"}}}
-- One entry per detected region id (plus any no-id extras), in reading order.
+Respond with compact single-line JSON only. Put "bubbles" first. Omit empty fields and sections.
+{"bubbles":[{"id":0,"who":"<speaker>","src":"<original>","en":"<English>"},{"box":[x,y,w,h],"src":"...","en":"...","kind":"sfx"}],"new_terms":{"<source name/term>":"<English>"},"characters":{"<English name>":{"pronoun":"he|she|they","register":"<how they speak>","note":"<role or relationship>"}}}
+- One entry per detected region id (plus any no-id extras), in reading order. Omit "kind" for dialogue. Return skipped regions last with only their "id" and "kind":"skip".
 - "new_terms": only newly established proper nouns/terms not already in the glossary.
 - "characters": only characters appearing on THIS page whose pronoun or register is not already recorded, or whom you can now describe more precisely.
 """.trim()

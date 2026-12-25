@@ -20,12 +20,12 @@ class TranslationService(
     private val cast: CastBook? = null,
 ) {
 
-    data class Outcome(val texts: List<String>, val engineLabel: String)
+    data class Outcome(val texts: List<String>, val engineLabel: String, val containsFresh: Boolean)
 
     /**
-     * @param onProgress receives the texts resolved so far — cache hits and
-     *   streamed answers, by input index — each time another answer lands,
-     *   so the page can be painted as it is written.
+     * @param onProgress receives cached lines on a mixed page before the
+     *   request, then the cumulative answer by input index. The second
+     *   argument distinguishes new answers from the initial replay.
      * @throws Exception whatever stopped the AI from answering: a missing
      *   or rejected key, the network, a rate limit. Nothing is translated
      *   any other way instead.
@@ -37,7 +37,7 @@ class TranslationService(
         kinds: List<BubbleKind>? = null,
         runs: List<Int>? = null,
         parts: List<Int>? = null,
-        onProgress: (suspend (Map<Int, String>) -> Unit)? = null,
+        onProgress: (suspend (texts: Map<Int, String>, containsFresh: Boolean) -> Unit)? = null,
     ): Outcome {
         val engine = LlmEngine(settings, glossary, cast)
         val resolved = arrayOfNulls<String>(items.size)
@@ -58,11 +58,16 @@ class TranslationService(
             }
         }
         if (missingIdx.isEmpty()) {
-            return Outcome(resolved.map { it ?: "" }, engine.label)
+            return Outcome(resolved.map { it ?: "" }, engine.label, containsFresh = false)
         }
         val missing = missingIdx.sorted().map { it to items[it] }
         val partial = HashMap<Int, String>()
-        for (i in items.indices) resolved[i]?.let { partial[i] = it }
+        // A clause being translated again as part of a run could change
+        // wording. Hold just those clauses until the new answer arrives.
+        if (onProgress != null) {
+            for (i in items.indices) if (i !in missingIdx) resolved[i]?.let { partial[i] = it }
+            if (partial.isNotEmpty()) onProgress(HashMap(partial), false)
+        }
         val fresh = engine.translateWithKinds(
             missing.map { it.second },
             missing.map { kinds?.getOrNull(it.first) ?: BubbleKind.DIALOGUE },
@@ -73,7 +78,7 @@ class TranslationService(
                 { k, en ->
                     missing.getOrNull(k)?.let { (idx, _) ->
                         partial[idx] = en
-                        emit(HashMap(partial))
+                        emit(HashMap(partial), true)
                     }
                 }
             },
@@ -94,7 +99,7 @@ class TranslationService(
                 resolved[idx] = ""
             }
         }
-        return Outcome(resolved.map { it ?: "" }, engine.label)
+        return Outcome(resolved.map { it ?: "" }, engine.label, fresh.any { it.isNotBlank() })
     }
 
     /** True when every item is already cached under [ns] — no network needed. */

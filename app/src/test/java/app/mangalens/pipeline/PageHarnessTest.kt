@@ -9,6 +9,7 @@ import android.graphics.Rect
 import app.mangalens.ocr.OcrEngine
 import app.mangalens.ocr.OcrLine
 import app.mangalens.overlay.BubbleOverlayView
+import app.mangalens.overlay.RenderBubble
 import app.mangalens.settings.AiVisionMode
 import app.mangalens.settings.AppSettings
 import app.mangalens.settings.LlmProvider
@@ -40,7 +41,8 @@ import org.robolectric.annotation.GraphicsMode
  * Opt-in: needs GEMINI_API_KEY and MANGALENS_PAGES (a directory of page
  * images) in the environment, and is skipped otherwise so CI stays
  * hermetic. Writes the translated pages, side by side with the originals,
- * to build/harness/ and prints the timings a reader would feel.
+ * to build/harness/ and times through the overlay's first nonempty draw.
+ * The offscreen canvas excludes MediaProjection and display scheduling.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -51,6 +53,44 @@ class PageHarnessTest {
     private class NoOcr : OcrEngine() {
         override suspend fun recognize(bitmap: Bitmap, setting: SourceLang) = Result(emptyList(), setting)
         override suspend fun recognizeRegion(bitmap: Bitmap, lang: SourceLang?): List<OcrLine> = emptyList()
+    }
+
+    /**
+     * A partial callback can arrive well before the view lays out and draws
+     * its text. Some cards don't fit at all. Time the visible sources on
+     * the same callback that feeds the service's diagnostics.
+     */
+    private inner class DrawMeter(private val page: Bitmap, private val revealedFrom: Int = 0) {
+        init {
+            RuntimeEnvironment.setQualifiers("+" + densityFor(page.width))
+        }
+
+        private val view = BubbleOverlayView(RuntimeEnvironment.getApplication()).apply {
+            layout(0, 0, page.width, page.height)
+        }
+        private val canvas = Canvas(page.copy(Bitmap.Config.ARGB_8888, true).apply { density = Bitmap.DENSITY_NONE })
+        private val started = System.nanoTime()
+        var ready = -1L
+        var first = -1L
+        var firstCount = 0
+        var firstNew = -1L
+
+        fun ms() = (System.nanoTime() - started) / 1_000_000
+
+        fun paint(cards: List<RenderBubble>) {
+            if (cards.isEmpty()) return
+            if (ready < 0) ready = ms()
+            view.setBubbles(cards, page)
+            canvas.drawBitmap(page, 0f, 0f, null)
+            view.onNextBubbleDrawn = { visible ->
+                if (first < 0) {
+                    first = ms()
+                    firstCount = visible.size
+                }
+                if (firstNew < 0 && visible.any { it.box.centerY() >= revealedFrom }) firstNew = ms()
+            }
+            view.draw(canvas)
+        }
     }
 
     @Test
@@ -82,21 +122,20 @@ class PageHarnessTest {
             val page = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }).apply { density = Bitmap.DENSITY_NONE }
-            val t0 = System.nanoTime()
-            fun ms() = (System.nanoTime() - t0) / 1_000_000
+            val draw = DrawMeter(page)
             val result = runBlocking {
                 val read = pipeline.startRead(page, settings, this)
                 val analysis = pipeline.analyze(page, settings)
-                val analysed = ms()
-                var first = -1L
+                val analysed = draw.ms()
                 var partials = 0
                 val r = pipeline.translate(analysis, settings, read = read, onPartial = { p ->
                     partials++
-                    if (first < 0 && p.bubbles.isNotEmpty()) first = ms()
+                    draw.paint(p.bubbles)
                 })
+                draw.paint(r.bubbles)
                 println(
-                    "[harness] ${file.name}: analysed ${analysed} ms · first paint $first ms · " +
-                        "final ${ms()} ms · $partials partials · ${r.bubbles.size} cards · ${r.engineLabel} · " +
+                    "[harness] ${file.name}: analysed ${analysed} ms · ready ${draw.ready} ms · first paint ${draw.first} ms · " +
+                        "final ${draw.ms()} ms · $partials partials · ${r.bubbles.size} cards · ${r.engineLabel} · " +
                         "${r.note ?: ""} · ${r.diag ?: ""}",
                 )
                 r
@@ -175,7 +214,6 @@ class PageHarnessTest {
             .apply { density = Bitmap.DENSITY_NONE }
         Canvas(translated).apply {
             drawBitmap(page, 0f, 0f, null)
-            // A view with no window draws its final, fully faded-in state.
             view.draw(this)
         }
         val pair = Bitmap.createBitmap(page.width * 2 + 16, page.height, Bitmap.Config.ARGB_8888)
@@ -279,32 +317,30 @@ class PageHarnessTest {
         // Frames named ..._y<offset>: the rows a stop newly reveals are the
         // bottom (offset - previous offset) of the frame.
         var lastY: Int? = null
-        for (file in frames) {
+        for ((index, file) in frames.withIndex()) {
             val page = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }).apply { density = Bitmap.DENSITY_NONE }
             val y = Regex("_y(\\d+)").find(file.nameWithoutExtension)?.groupValues?.get(1)?.toInt()
-            val revealedFrom = if (y != null && lastY != null) page.height - (y - lastY!!) else 0
+            val revealedFrom = when {
+                index == 0 -> 0
+                y != null && lastY != null && y >= lastY -> page.height - (y - lastY)
+                else -> Int.MAX_VALUE // Unknown offsets cannot distinguish scroll carry.
+            }
             lastY = y
-            val t0 = System.nanoTime()
-            fun ms() = (System.nanoTime() - t0) / 1_000_000
+            val draw = DrawMeter(page, revealedFrom)
             val result = runBlocking {
                 val read = pipeline.startRead(page, settings, this)
                 val analysis = pipeline.analyze(page, settings)
-                var first = -1L
-                var firstCount = 0
-                var firstNew = -1L
                 val r = pipeline.translate(analysis, settings, read = read, onPartial = { p ->
-                    if (first < 0 && p.bubbles.isNotEmpty()) {
-                        first = ms()
-                        firstCount = p.bubbles.size
-                    }
-                    if (firstNew < 0 && p.bubbles.any { it.box.centerY() >= revealedFrom }) firstNew = ms()
+                    draw.paint(p.bubbles)
                 })
-                if (firstNew < 0 && r.bubbles.any { it.box.centerY() >= revealedFrom }) firstNew = ms()
-                val newCards = r.bubbles.count { it.box.centerY() >= revealedFrom }
+                draw.paint(r.bubbles)
+                val newCards = if (revealedFrom == Int.MAX_VALUE) "unknown" else
+                    r.bubbles.count { it.box.centerY() >= revealedFrom }.toString()
                 println(
-                    "[scroll] ${file.name}: first paint $first ms ($firstCount cards) · first new $firstNew ms · final ${ms()} ms · " +
+                    "[scroll] ${file.name}: first paint ${draw.first} ms (${draw.firstCount} cards) · " +
+                        "first new ${draw.firstNew} ms · final ${draw.ms()} ms · " +
                         "${r.bubbles.size} cards ($newCards new) · ${r.diag ?: ""}",
                 )
                 r

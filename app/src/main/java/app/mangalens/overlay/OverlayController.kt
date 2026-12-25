@@ -51,7 +51,9 @@ class OverlayController(private val context: Context, private val listener: List
     }
 
     private val wm = context.getSystemService(WindowManager::class.java)
-    val bubbleView = BubbleOverlayView(context)
+    // A live translation should already be legible on its first frame.
+    // This also avoids feeding a fade's redraws back through capture.
+    val bubbleView = BubbleOverlayView(context).apply { animates = { false } }
 
     /**
      * The dark gaps: drawn under the lettering, in the lettering's own window. A window of their
@@ -283,8 +285,8 @@ class OverlayController(private val context: Context, private val listener: List
     }
 
     /** Sweeps the busy ring on the button while a translation pass runs. */
-    fun setBusy(busy: Boolean) {
-        button?.setBusy(busy)
+    fun setBusy(busy: Boolean, sweep: Boolean = busy) {
+        button?.setBusy(busy, sweep)
     }
 
     /**

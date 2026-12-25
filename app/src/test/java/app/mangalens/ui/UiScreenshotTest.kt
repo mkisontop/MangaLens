@@ -610,6 +610,7 @@ internal object NoSink : SettingsSink {
     override fun setAiVision(v: app.mangalens.settings.AiVisionMode) = Unit
     override fun setAiReasoning(v: app.mangalens.settings.AiReasoning) = Unit
     override fun setDataSaver(v: Boolean) = Unit
+    override fun setFastPreview(v: Boolean) = Unit
     override fun setAiCleanup(v: Boolean) = Unit
     override fun setDiagnostics(v: Boolean) = Unit
     override fun setTextScale(v: Float) = Unit

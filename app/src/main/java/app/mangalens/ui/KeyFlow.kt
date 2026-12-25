@@ -63,6 +63,7 @@ internal interface SettingsSink {
     fun setAiVision(v: AiVisionMode)
     fun setAiReasoning(v: AiReasoning)
     fun setDataSaver(v: Boolean)
+    fun setFastPreview(v: Boolean)
     fun setAiCleanup(v: Boolean)
     fun setDiagnostics(v: Boolean)
     fun setTextScale(v: Float)
@@ -96,6 +97,7 @@ internal class RepoSink(private val scope: CoroutineScope, private val repo: Set
     override fun setAiVision(v: AiVisionMode) = write { setAiVision(v) }
     override fun setAiReasoning(v: AiReasoning) = write { setAiReasoning(v) }
     override fun setDataSaver(v: Boolean) = write { setDataSaver(v) }
+    override fun setFastPreview(v: Boolean) = write { setFastPreview(v) }
     override fun setAiCleanup(v: Boolean) = write { setAiCleanup(v) }
     override fun setDiagnostics(v: Boolean) = write { setDiagnostics(v) }
     override fun setTextScale(v: Float) = write { setTextScale(v) }

@@ -26,6 +26,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
@@ -78,18 +79,21 @@ class PageReaderTest {
         private val behave: suspend (call: Int, model: String, onDelta: suspend (String) -> Unit) -> String,
     ) : PageReader.Transport {
         val calls = CopyOnWriteArrayList<Pair<String, JSONObject>>()
+        val requests = CopyOnWriteArrayList<Pair<GeminiApi.Body, Boolean>>()
         val startedAt = CopyOnWriteArrayList<Long>()
         val cancelled = AtomicInteger()
 
         override suspend fun stream(
             model: String,
-            body: JSONObject,
+            body: GeminiApi.Body,
+            independent: Boolean,
             onSent: () -> Unit,
             onFinish: (String) -> Unit,
             onDelta: suspend (String) -> Unit,
         ): String {
             val n = synchronized(calls) {
-                calls.add(model to body)
+                calls.add(model to body.json)
+                requests.add(body to independent)
                 startedAt.add(System.nanoTime())
                 calls.size - 1
             }
@@ -381,6 +385,48 @@ class PageReaderTest {
     // ---- racing and hedging ----
 
     @Test
+    fun `a stalled first socket cannot hold up the Korean page on the second`() = runBlocking {
+        val first = item(listOf(100, 100, 210, 390), "speech", "Tae-oh", "왜 그래?", "What's wrong?").apply {
+            remove("kind")
+        }
+        val second = item(listOf(500, 300, 610, 700), "speech", "Mina", "괜찮아.", "I'm fine.")
+        val sent = AtomicInteger()
+        val firstPaint = CompletableDeferred<Unit>()
+        val lost = CompletableDeferred<Unit>()
+        val server = FakeHttpServer { ex ->
+            ex.startEvents()
+            if (sent.getAndIncrement() == 0) {
+                ex.awaitHangUp()
+                lost.complete(Unit)
+            } else {
+                ex.event(event("{\"items\":[$first"))
+                runBlocking { withTimeout(5_000) { firstPaint.await() } }
+                ex.event(event(",$second]}", "STOP"))
+                ex.awaitHangUp()
+            }
+        }
+        GeminiApi.base = server.base
+        try {
+            val read = PageReader(AppSettings(apiKey = "k")).start(this, page(), SourceLang.KO)
+            val items = withTimeout(5_000) {
+                read.collect { firstPaint.complete(Unit) }
+            }
+            withTimeout(2_000) { lost.await() }
+            assertEquals(listOf("What's wrong?", "I'm fine."), items.map { it.en })
+            assertEquals(ItemKind.SPEECH, items.first().kind)
+            assertEquals("왜 그래?", items.first().src)
+            assertEquals(listOf("Tae-oh: What's wrong?", "Mina: I'm fine."), StoryContext.snapshot())
+            assertFalse(read.cutOff)
+            assertEquals(2, server.exchanges.size)
+            assertEquals(1, server.exchanges.map { it.body }.distinct().size)
+            assertTrue(server.exchanges.all { it.target.contains("gemini-flash-latest:streamGenerateContent") })
+        } finally {
+            server.close()
+            GeminiApi.base = GeminiApi.BASE
+        }
+    }
+
+    @Test
     fun `the first request to deliver an item wins and the other is cancelled`() = runBlocking {
         val transport = FakeTransport { call, _, onDelta ->
             if (call == 0) {
@@ -411,6 +457,8 @@ class PageReaderTest {
         val t0 = System.nanoTime()
         reader(transport, race = 2).read(page(), SourceLang.JA)
         assertEquals(2, transport.calls.size)
+        assertEquals(listOf(false, true), transport.requests.map { it.second })
+        assertSame(transport.requests.first().first.compressed, transport.requests.last().first.compressed)
         val lag = (transport.startedAt[1] - transport.startedAt[0]) / 1_000_000
         assertTrue("duplicate after $lag ms", lag >= 300)
         assertTrue((System.nanoTime() - t0) / 1_000_000 < 2_000)
@@ -931,6 +979,7 @@ class PageReaderTest {
             itemProps.getJSONArray("propertyOrdering").toString(),
         )
         assertEquals(setOf("box_2d", "kind", "who", "src", "en"), itemProps.getJSONObject("properties").keys().asSequence().toSet())
+        assertEquals(JSONArray(listOf("box_2d", "src", "en")).toString(), itemProps.getJSONArray("required").toString())
         assertFalse(body.has("safetySettings"))
         assertFalse(body.has("serviceTier"))
         assertEquals("low", config.getJSONObject("thinkingConfig").getString("thinkingLevel"))

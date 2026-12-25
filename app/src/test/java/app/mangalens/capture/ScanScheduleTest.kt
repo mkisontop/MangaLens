@@ -244,10 +244,12 @@ class ScanScheduleTest {
     fun `a programmatic glide through a blank gutter also resets both deadlines`() = runBlocking {
         schedule.sampled(original, 0, moved = true)
         now = 1000
-        schedule.await(120, -1, allowReadAt = 0, movedUntil = now)
+        val candidate = schedule.await(120, -1, allowReadAt = 0, movedUntil = now)
         assertEquals(1040L, now)
+        assertFalse(candidate.settled(now, 120, movedUntil = 1000))
         schedule.await(120, -1, movedUntil = 1000)
         assertEquals(1120L, now)
+        assertTrue(candidate.settled(now, 120, movedUntil = 1000))
     }
 
     @Test

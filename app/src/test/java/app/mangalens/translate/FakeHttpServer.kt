@@ -39,8 +39,8 @@ internal class FakeHttpServer(private val handler: (Exchange) -> Unit) : Closeab
         }
 
         /** Opens a close-delimited event stream; follow with [event] calls. */
-        fun startEvents() {
-            out.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".toByteArray())
+        fun startEvents(code: Int = 200) {
+            out.write("HTTP/1.1 $code X\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".toByteArray())
             out.flush()
         }
 
