@@ -81,6 +81,32 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun `official installs including v2 upgrade in place to 2_1 and stop prompting afterwards`() {
+        val url = "https://github.com/mkisontop/MangaLens/releases/download/v2.1.0"
+        val assets = listOf(
+            "MangaLens-2.1.0-legacy-update-android9plus.apk",
+            "MangaLens-legacy-update.apk",
+            "MangaLens-2.1.0.apk",
+            "MangaLens.apk",
+            "checksums.txt",
+        ).associateWith { "$url/$it" }
+        fun offer(current: String, api: Int, track: UpdateChecker.SigningTrack = UpdateChecker.SigningTrack.RELEASE) =
+            updateFor(current, api, track, assets, UpdateChecker.numeric("v2.1.0"))
+
+        for (api in listOf(26, 28, 30, 35)) {
+            for (installed in listOf("0.9.2", "1.1.4", "2.0.0")) {
+                val update = checkNotNull(offer(installed, api))
+                assertEquals(UpdateChecker.Update("2.1.0", "$url/MangaLens.apk"), update)
+            }
+            assertEquals(null, offer("2.1.0", api))
+            assertEquals(null, offer("2.1.1", api))
+        }
+        val bridge = checkNotNull(offer("0.9.1", 28, UpdateChecker.SigningTrack.LEGACY_DEBUG))
+        assertEquals(UpdateChecker.Update("2.1.0", "$url/MangaLens-legacy-update.apk", legacyBridge = true), bridge)
+        assertTrue(checkNotNull(offer("0.9.1", 27, UpdateChecker.SigningTrack.LEGACY_DEBUG)).requiresReinstall)
+    }
+
+    @Test
     fun `debug-signed installs use the rotation bridge on Android 9 and newer`() {
         val update = updateFor("0.9.1", 28, UpdateChecker.SigningTrack.LEGACY_DEBUG)!!
 

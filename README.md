@@ -19,11 +19,12 @@ while your AI provider reads newly revealed dialogue.
 · [all releases](https://github.com/mkisontop/mangalens/releases)
 · [changelog](CHANGELOG.md)
 
-The current release is [**2.0.0**](https://github.com/mkisontop/MangaLens/releases/tag/v2.0.0). Still on 0.9.1? Follow the
-[one-time update instructions](#one-time-update-from-091) instead of using
-the normal APK.
+The current release is [**2.1.0**](https://github.com/mkisontop/MangaLens/releases/tag/v2.1.0).
+If you have 2.0.0 or any official version since 0.9.2, open **MangaLens.apk**
+and choose **Update**. Leave MangaLens installed to keep your settings
+and keys. Still on 0.9.1? Follow the [one-time update instructions](#one-time-update-from-091).
 
-## Faster reading in the development build
+## Faster reading in 2.1
 
 **AI-only remains the default**, including after an upgrade. For a Korean
 chapter, select **Korean** so the phone can skip guessing the language.
@@ -211,12 +212,12 @@ signature.
 ## Translation
 
 The selected AI provider supplies every final translation. By default,
-each line appears in the AI's words. The development build also offers
-[optional local previews](#faster-reading-in-the-development-build).
+each line appears in the AI's words. You can also enable
+[optional local previews](#faster-reading-in-21).
 
 | Provider | Speed | Setup | Notes |
 |---|---|---|---|
-| **Gemini** *(default, recommended)* | streams the first completed line | API key | Reads balloons, captions, text on the art and sound effects. Get a key at [Google AI Studio](https://aistudio.google.com/apikey). The model picker fetches Google's live list. See [Quick Gemini dialogue](#faster-reading-in-the-development-build) for the development defaults. |
+| **Gemini** *(default, recommended)* | streams the first completed line | API key | Reads balloons, captions, text on the art and sound effects. Get a key at [Google AI Studio](https://aistudio.google.com/apikey). The model picker fetches Google's live list. See [Quick Gemini dialogue](#faster-reading-in-21) for the default models. |
 | **Claude, OpenAI, OpenRouter, any OpenAI-compatible endpoint** | depends on provider and model | API key (a custom endpoint may need only its URL) | The classic path: on-device OCR finds the regions and the AI translates them, streamed balloon by balloon (**AI Vision** sends the page where on-device OCR struggles). |
 
 With every provider, rolling story context, a **persistent glossary** and a
@@ -827,7 +828,7 @@ not affected.
 
 **Slow internet?** Previously translated lines can reappear from memory.
 Turn on **Data saver** in Tweaks → More options to shrink page uploads.
-The development build's optional local previews can help while you wait.
+Optional local previews can help while you wait.
 Final translations still require a working connection to your provider.
 
 **Which languages?** Korean, Japanese (incl. reasonable vertical text), Chinese

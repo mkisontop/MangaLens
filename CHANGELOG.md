@@ -1,15 +1,15 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
-- **Quick Gemini dialogue** is on by default. With Automatic, Gemini 3.5 Flash-Lite translates clear speech balloons while Gemini 3.6 Flash reads the page. Both translations come from Gemini. The page reading can revise individual lines. Choose a specific model to use it for both, or turn off Quick Gemini dialogue in **Tweaks → More options**.
-- The reader can prepare the JPEG, look for a matching page and recognize text in parallel as the screen settles. A fresh page still waits for confirmed stillness before sending anything to Gemini.
-- Gemini's two page requests use independent connections. A stalled connection can no longer block both attempts. The app finishes a completed stream without waiting for the server to disconnect.
-- OCR and page matching can run together. Lines appear as soon as their positions are confirmed, including when a stream pauses. Follow-up translations also appear as they arrive.
-- New text draws at full opacity. The reader does less work copying frames, matching earlier pages and checking motion.
-- Rereads can reuse recent balloon and panel outlines when all detection inputs match. The reader still checks the current lettering before replaying English.
-- AI-only stays on by default. **Tweaks → More options → Local previews** can show temporary on-device translations of recognized speech balloons while the AI works. The first language download requires Wi-Fi.
-- **Diagnostics** separates the time to new AI text from local previews and the first visible draw, which can include reused lines.
+**Read the first translated balloons while Gemini is still working on the page.**
+
+**Updating from 2.0.0 or any official release since 0.9.2?** Open **MangaLens.apk** and choose **Update**. Leave the existing app installed to keep your settings and keys. For 0.9.1, follow the [one-time update instructions](https://github.com/mkisontop/MangaLens/blob/v2.1.0/README.md#one-time-update-from-091). Requires Android 8 or later on an arm64 device.
+
+- **Quick Gemini dialogue** is on by default. With Automatic, Gemini 3.5 Flash-Lite translates recognized text from clear speech balloons while Gemini 3.6 Flash reads the page image. Both requests go to Google and can count toward your API quota. The page reading can refine individual lines. A model you picked yourself stays selected.
+- **Faster page turns.** The reader prepares the image, recognizes text and checks for familiar pages in parallel. Independent connections let one request proceed if another stalls. Translations appear at full opacity as they arrive.
+- **AI-only by default.** You can turn on **Tweaks → More options → Local previews** for temporary on-device translations. The first language download requires Wi-Fi.
+- **Measure fresh text.** In **Tweaks → More options → Diagnostics**, look for **AI** to see how long you waited for new provider text. The first visible draw can include reused lines. Local previews have a separate timer.
 
 ## 2.0.0
 
